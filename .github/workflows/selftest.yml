@@ -1,0 +1,28 @@
+name: self-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install transformers
+          # the ORT proof runs on linux (CPU EP; no CoreML there — the
+          # worker reports the fallback). mlx has cpu wheels for linux;
+          # the mlx proofs run where it installs, skip with a printed
+          # reason where not.
+          pip install onnxruntime onnx
+          pip install mlx || true
+      - name: Disaggregation selftest
+        run: python3 -m disagg.selftest
