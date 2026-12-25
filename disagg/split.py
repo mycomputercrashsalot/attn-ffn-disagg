@@ -61,7 +61,24 @@ class Shuttle:
         return output
 
 
+class _AggregateShuttle:
+    """Sums the per-pair shuttles of a mixed (per-layer) assignment."""
+
+    def __init__(self, shuttles):
+        self.shuttles = shuttles
+
+    @property
+    def bytes_moved(self):
+        return sum(s.bytes_moved for s in self.shuttles)
+
+    @property
+    def time_s(self):
+        return sum(s.time_s for s in self.shuttles)
+
+
 def find_decoder_layers(model):
+    from .ffn import find_ffn
+
     for path in ("model.layers", "transformer.h", "gpt_neox.layers",
                  "transformer.blocks"):
         obj = model
@@ -77,32 +94,46 @@ def find_decoder_layers(model):
                 layers = list(obj)
             except TypeError:
                 continue
-            if layers and hasattr(layers[0], "mlp"):
+            if layers and find_ffn(layers[0]) is not None:
                 return layers
-    raise SystemExit("ERROR: could not locate decoder layers with .mlp on "
-                     "this model family")
+    raise SystemExit("ERROR: could not locate decoder layers with a "
+                     "mainstream FFN on this model family")
 
 
-def split_model(model, attn_device: str, ffn_device: str):
+def split_model(model, attn_device: str, ffn_device):
     """Place the residual stream (attention, norms, embeddings, lm_head) on
-    attn_device and every layer's FFN on ffn_device. Returns the shuttle
-    and the bridged (layer, mlp) pairs — unbridge() restores them."""
+    attn_device and every layer's FFN on ffn_device — a single device
+    string or a per-layer list (mixed assignments from the placement
+    optimizer). Returns the shuttle and the bridged (layer, mlp) pairs
+    — unbridge() restores them."""
     model.to(attn_device)
     layers = find_decoder_layers(model)
-    shuttle = Shuttle(attn_device, ffn_device)
+    pair_shuttles = []
     bridged = []
-    for layer in layers:
-        mlp = layer.mlp
-        mlp.to(ffn_device)
-        mlp.register_forward_pre_hook(shuttle.pre_hook)
-        mlp.register_forward_hook(shuttle.post_hook)
+    for i, layer in enumerate(layers):
+        from .ffn import find_ffn
+        found = find_ffn(layer)
+        if found is None:
+            raise SystemExit(
+                f"ERROR: {type(layer).__name__} has no mainstream FFN "
+                f"module — refusing rather than mis-computing")
+        mlp, _ = found
+        target = ffn_device[i] if isinstance(ffn_device, list) \
+            else ffn_device
+        mlp.to(target)
+        sh = Shuttle(attn_device, target)
+        pair_shuttles.append(sh)
+        mlp.register_forward_pre_hook(sh.pre_hook)
+        mlp.register_forward_hook(sh.post_hook)
         bridged.append((layer, mlp))
     n_ffn = sum(p.numel() for _, m in bridged for p in m.parameters())
     n_total = sum(p.numel() for p in model.parameters())
     log(f"split: {len(bridged)} FFNs ({n_ffn/1e6:.1f}M params, "
         f"{100*n_ffn/max(n_total,1):.1f}% of the model) on {ffn_device}; "
         f"attention + residual stream on {attn_device}")
-    return shuttle, bridged
+    if isinstance(ffn_device, list):
+        return _AggregateShuttle(pair_shuttles), bridged
+    return pair_shuttles[0], bridged
 
 
 def unbridge(bridged):

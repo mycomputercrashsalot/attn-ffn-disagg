@@ -42,30 +42,48 @@ def log(msg: str):
 
 
 class MLXFFNClient:
-    """One connection to a worker. fwd/bwd/step/get/ping speak the
-    disagg.serve protocol; call() is the inference fast path. Counts
-    bytes and rpc time per call so the split cost stays a measurement."""
+    """A pool of connections to a worker (one by default; pass
+    connections=k for the pipelined forward, so k chunks are in flight
+    at once — each connection is used by one thread at a time).
+    fwd/bwd/step/get/ping speak the disagg.serve protocol; call() is the
+    inference fast path. Counts bytes and rpc time per call so the split
+    cost stays a measurement."""
 
     def __init__(self, host: str, port: int, transport: str = "socket",
-                 shm_size: int = 256 * 1024 * 1024):
-        self.sock = socket.create_connection((host, port), timeout=120)
-        if transport == "shm":
-            from .shm import ShmChannel
-            self.channel = ShmChannel(shm_size).connect(self.sock)
-        else:
-            self.channel = None
+                 shm_size: int = 256 * 1024 * 1024, connections: int = 1):
+        import threading
+
+        self.host = host
+        self.port = port
+        self._transport = transport
+        self._shm_size = shm_size
+        self._cond = threading.Condition()
         self.bytes_moved = 0
         self.time_s = 0.0
         self.calls = 0
+        self._conns = [self._connect_one() for _ in range(connections)]
+        self._free = list(self._conns)
 
-    def _call_raw(self, payload: bytes) -> bytes:
-        t0 = time.perf_counter()
-        if self.channel is not None:
-            resp = self.channel.call(payload)
+    def _connect_one(self) -> dict:
+        sock = socket.create_connection((self.host, self.port),
+                                        timeout=120)
+        if self._transport == "shm":
+            from .shm import ShmChannel
+            channel = ShmChannel(self._shm_size).connect(sock)
         else:
-            from .serve import recv_exact, recv_line
-            self.sock.sendall(payload)
-            line = recv_line(self.sock)
+            channel = None
+        return {"sock": sock, "channel": channel}
+
+    def _call_on(self, conn: dict, payload: bytes) -> bytes:
+        t0 = time.perf_counter()
+        if conn["channel"] is not None:
+            resp = conn["channel"].call(payload)
+        else:
+            from .serve import ConnReader
+            reader = conn.setdefault(
+                "reader", ConnReader(conn["sock"]))
+            conn["sock"].sendall(payload)
+            line = reader.line()
             if line is None:
                 raise ConnectionError("worker closed mid-header")
             req = json.loads(line)
@@ -77,12 +95,24 @@ class MLXFFNClient:
                 for d in shape:
                     m *= d
                 n += m * 4
-            body = recv_exact(self.sock, n) if n else b""
+            body = reader.exact(n) if n else b""
             resp = line + body
         self.time_s += time.perf_counter() - t0
         self.bytes_moved += 2 * len(payload)
         self.calls += 1
         return resp
+
+    def _call_raw(self, payload: bytes) -> bytes:
+        with self._cond:
+            while not self._free:
+                self._cond.wait()
+            conn = self._free.pop()
+        try:
+            return self._call_on(conn, payload)
+        finally:
+            with self._cond:
+                self._free.append(conn)
+                self._cond.notify()
 
     @staticmethod
     def _parse(resp: bytes):
@@ -113,6 +143,17 @@ class MLXFFNClient:
                 np.float32, copy=False).tobytes()
         return out
 
+    @staticmethod
+    def _frame_multi(req: dict, tensors) -> bytes:
+        """Header + several concatenated float32 tensors (attention
+        ships x, cos, sin)."""
+        import numpy as np
+        body = b""
+        for t in tensors:
+            body += t.detach().cpu().numpy().astype(
+                np.float32, copy=False).tobytes()
+        return json.dumps(req).encode() + b"\n" + body
+
     # ── protocol ops ──────────────────────────────────────────────────
 
     def call(self, layer_idx: int, x):
@@ -124,6 +165,16 @@ class MLXFFNClient:
 
     def fwd(self, layer_idx: int, x):
         return self.call(layer_idx, x)
+
+    def attn_call(self, layer_idx: int, x, cos, sin):
+        """One attention forward on the worker (rope convention: the
+        block's own cos/sin ship with the hidden states)."""
+        payload = self._frame_multi(
+            {"op": "fwd", "part": "attn", "layer": layer_idx,
+             "shapes": [list(x.shape), list(cos.shape),
+                        list(sin.shape)]}, [x, cos, sin])
+        return self._parse(self._call_raw(payload))[0].to(
+            x.device, dtype=x.dtype)
 
     def bwd(self, layer_idx: int, dy):
         payload = self._frame({"op": "bwd", "layer": layer_idx,
@@ -140,9 +191,15 @@ class MLXFFNClient:
         self._parse(self._call_raw(self._frame({"op": "zero"})))
 
     def get_weights(self, layer_idx: int):
-        tensors = self._parse(self._call_raw(
-            self._frame({"op": "get", "layer": layer_idx})))
-        return {"gate": tensors[0], "up": tensors[1], "down": tensors[2]}
+        payload = self._frame({"op": "get", "layer": layer_idx})
+        resp = self._call_raw(payload)
+        hdr, _, _ = resp.partition(b"\n")
+        import json
+        keys = json.loads(hdr).get("keys")
+        tensors = self._parse(resp)
+        if keys is None:  # older worker: llama layout
+            keys = ["gate", "up", "down"]
+        return {k: t for k, t in zip(keys, tensors)}
 
     def ping(self, payload: bytes) -> bytes:
         """Echo op: measures the transport with no compute."""
@@ -156,9 +213,10 @@ class MLXFFNClient:
         return body
 
     def close(self):
-        if self.channel is not None:
-            self.channel.close()
-        self.sock.close()
+        for conn in self._conns:
+            if conn["channel"] is not None:
+                conn["channel"].close()
+            conn["sock"].close()
 
 
 class MLXFFNShim(torch.nn.Module):
@@ -175,19 +233,32 @@ class MLXFFNShim(torch.nn.Module):
         return self.client.call(self.layer_idx, x)
 
 
+class MLXResidualShim(MLXFFNShim):
+    """The mpt/bloom convention: the block calls ffn(x, residual) and
+    the module adds the residual itself. the worker stays a pure FFN;
+    the residual add happens torch-side."""
+
+    def forward(self, x, residual):
+        return residual + self.client.call(self.layer_idx, x)
+
+
 class _FFNFunction(torch.autograd.Function):
     """Training forward/backward through the worker. Weight gradients
     accumulate on the worker; only dx comes back through autograd."""
 
     @staticmethod
-    def forward(ctx, client, layer_idx, x):
+    def forward(ctx, client, layer_idx, x, residual=None):
         ctx.client = client
         ctx.layer_idx = layer_idx
-        return client.fwd(layer_idx, x)
+        out = client.fwd(layer_idx, x)
+        ctx.has_residual = residual is not None
+        return out + residual if ctx.has_residual else out
 
     @staticmethod
     def backward(ctx, dy):
         dx = ctx.client.bwd(ctx.layer_idx, dy)
+        if ctx.has_residual:
+            return None, None, dx, dy
         return None, None, dx
 
 
@@ -204,23 +275,131 @@ class MLXTrainShim(torch.nn.Module):
         return _FFNFunction.apply(self.client, self.layer_idx, x)
 
 
+class MLXTrainResidualShim(MLXTrainShim):
+    """Training stand-in for the mpt/bloom convention (see
+    MLXResidualShim)."""
+
+    def forward(self, x, residual):
+        return _FFNFunction.apply(self.client, self.layer_idx, x,
+                                  residual)
+
+
+class MLXAttnShim(torch.nn.Module):
+    """Stands in for one layer's attention module on the inference
+    path: q/k/v/o projections, rope with the block's own cos/sin, GQA
+    and causal softmax all run on the worker. Falls back to the
+    original torch module when a non-trivial attention mask or a kv
+    cache shows up (the worker attends over the full prefix — correct,
+    but there is no cache reuse across steps)."""
+
+    def __init__(self, client: MLXFFNClient, layer_idx: int,
+                 original: torch.nn.Module):
+        super().__init__()
+        self.client = client
+        self.layer_idx = layer_idx
+        self.original = original
+        self._warned = False
+
+    def forward(self, x=None, hidden_states=None,
+                position_embeddings=None, attention_mask=None,
+                **kwargs):
+        # transformers 5.x passes hidden_states positionally or by
+        # keyword depending on the family; accept both
+        if x is None:
+            x = hidden_states
+        # an EMPTY cache object is how plain forwards come (use_cache
+        # on, nothing cached yet) — the worker path is fine there; a
+        # cache WITH content means generation history: fall back
+        pkv = kwargs.get("past_key_values")
+        cache_loaded = pkv is not None and not (
+            hasattr(pkv, "get_seq_length")
+            and pkv.get_seq_length() == 0)
+        if attention_mask is not None or position_embeddings is None \
+                or cache_loaded:
+            if not self._warned:
+                log("attention shim fell back to torch (mask or "
+                    "loaded kv cache in play — the worker path is "
+                    "full-prefix, cacheless)")
+                self._warned = True
+            return self.original(
+                x, position_embeddings=position_embeddings,
+                attention_mask=attention_mask, **kwargs)
+        cos, sin = position_embeddings
+        y = self.client.attn_call(self.layer_idx, x, cos, sin)
+        # the causal-lm attention interface returns (output, weights)
+        return (y, None)
+
+
+def bridge_attention(model, host: str, port: int,
+                     transport: str = "socket", connections: int = 1):
+    """Attention bridge: replace every rope-convention attention module
+    with a shim routed to the worker — the FFN bridge's sibling, so
+    attention can run on mlx too. Combine with bridge_model to put both
+    halves on the worker."""
+    from .ffn import find_attn
+    from .split import find_decoder_layers
+
+    client = MLXFFNClient(host, port, transport=transport,
+                          connections=connections)
+    layers = find_decoder_layers(model)
+    bridged = []
+    for i, layer in enumerate(layers):
+        found = find_attn(layer)
+        if found is None:
+            raise SystemExit(
+                f"ERROR: {type(layer).__name__} has no recognizable "
+                f"attention module — refusing rather than "
+                f"mis-computing")
+        original, attr = found
+        shim = MLXAttnShim(client, i, original)
+        setattr(layer, attr, shim)
+        bridged.append((layer, attr, original, shim))
+    n_moved = sum(p.numel() for _, _, o, _ in bridged
+                  for p in o.parameters())
+    log(f"attn-bridged {len(bridged)} attention modules "
+        f"({n_moved/1e6:.1f}M params) to {host}:{port} ({transport}); "
+        f"FFNs stay in torch")
+    return client, bridged
+
+
+def unbridge_attention(bridged):
+    """Put the original torch attention modules back."""
+    for layer, attr, original, shim in bridged:
+        if getattr(layer, attr, None) is shim:
+            setattr(layer, attr, original)
+
+
 def _replace_mlps(model, shim_factory):
+    from .ffn import detect_ffn, find_ffn
     from .split import find_decoder_layers
 
     layers = find_decoder_layers(model)
     bridged = []
     for i, layer in enumerate(layers):
-        original = layer.mlp
-        layer.mlp = shim_factory(i)
-        bridged.append((layer, original, layer.mlp))
+        found = find_ffn(layer)
+        if found is None:
+            raise SystemExit(
+                f"ERROR: {type(layer).__name__} has no mainstream FFN "
+                f"module — refusing rather than mis-computing")
+        original, ffn_attr = found
+        residual = detect_ffn(original,
+                              model.config).get("residual_arg", False)
+        shim = shim_factory(i, residual=residual)
+        setattr(layer, ffn_attr, shim)
+        bridged.append((layer, original, shim))
     return bridged
 
 
-def bridge_model(model, host: str, port: int, transport: str = "socket"):
+def bridge_model(model, host: str, port: int, transport: str = "socket",
+                 connections: int = 1):
     """Inference bridge: replace every decoder layer's mlp with a shim
-    routed to the worker."""
-    client = MLXFFNClient(host, port, transport=transport)
-    bridged = _replace_mlps(model, lambda i: MLXFFNShim(client, i))
+    routed to the worker. connections>1 pools connections for
+    pipelined_forward."""
+    client = MLXFFNClient(host, port, transport=transport,
+                          connections=connections)
+    bridged = _replace_mlps(
+        model, lambda i, residual=False:
+        (MLXResidualShim if residual else MLXFFNShim)(client, i))
     n_moved = sum(p.numel() for _, m, _ in bridged for p in m.parameters())
     log(f"bridged {len(bridged)} FFNs ({n_moved/1e6:.1f}M params) to "
         f"{host}:{port} ({transport}); attention stays in torch")
@@ -233,7 +412,9 @@ def train_bridge_model(model, host: str, port: int,
     loss.backward(), call client.step(lr) for the FFN weights and step a
     torch optimizer over the remaining parameters."""
     client = MLXFFNClient(host, port, transport=transport)
-    bridged = _replace_mlps(model, lambda i: MLXTrainShim(client, i))
+    bridged = _replace_mlps(
+        model, lambda i, residual=False:
+        (MLXTrainResidualShim if residual else MLXTrainShim)(client, i))
     n_moved = sum(p.numel() for _, m, _ in bridged for p in m.parameters())
     log(f"train-bridged {len(bridged)} FFNs ({n_moved/1e6:.1f}M params) "
         f"to {host}:{port} ({transport}); gradients flow both ways, FFN "
@@ -243,5 +424,43 @@ def train_bridge_model(model, host: str, port: int,
 
 def unbridge(bridged):
     """Put the original torch mlps back."""
-    for layer, original, _ in bridged:
-        layer.mlp = original
+    for layer, original, shim in bridged:
+        # the shim sits on whichever attribute the family keeps its
+        # FFN under (mlp, or ffn on mpt-style blocks)
+        for attr in ("mlp", "ffn"):
+            if getattr(layer, attr, None) is shim:
+                setattr(layer, attr, original)
+                break
+
+
+def pipelined_forward(model, input_ids, micro: int = 2):
+    """Micro-batch the batch dimension through a bridged model: while
+    the worker computes one chunk's FFNs, torch computes another chunk's
+    attention — the double-buffered shuttle, made real for batched
+    forward. Bridge the model with connections>=micro so every in-flight
+    chunk owns a connection. Returns logits equal to
+    model(input_ids).logits, concatenated over the batch."""
+    import threading
+
+    import torch
+
+    batch = input_ids.shape[0]
+    if batch <= micro:
+        with torch.inference_mode():
+            return model(input_ids=input_ids).logits
+    chunks = [input_ids[i:i + micro]
+              for i in range(0, batch, micro)]
+    results = [None] * len(chunks)
+
+    def run(k):
+        with torch.inference_mode():
+            results[k] = model(input_ids=chunks[k]).logits
+
+    threads = [threading.Thread(target=run, args=(k,))
+               for k in range(1, len(chunks))]
+    for t in threads:
+        t.start()
+    run(0)
+    for t in threads:
+        t.join()
+    return torch.cat(results, dim=0)

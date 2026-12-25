@@ -1,70 +1,43 @@
-# attn-ffn-disagg
+attn-ffn-disagg
 
-attention/FFN disaggregation: attention (and the KV cache) on one device,
-the FFNs on another — torch-to-torch, or across runtimes through a worker
-process. every path proves output equivalence against a monolithic run
-and reports the transfer cost.
+attention/FFN disaggregation: attention (and the KV cache) on one device, the FFNs on another, torch-to-torch or across runtimes through a worker process. every path proves output equivalence against a monolithic run and reports the transfer cost.
 
-## torch device split
+the FFNs (disagg.ffn) support general popular styles, not just 1 LLM family. detection walks the module tree for projections whose shapes satisfy the FFN algebra — gated y = down(act(gate(x)) * up(x)) or dense y = down(act(up(x))) — with any projection module type (Linear, Conv1D, whatever carries a 2-D weight), biases where they exist, and the residual-add convention some blocks fold into their ffn. the activation is identified by probing the module's own activation on a grid and matching the curve (its class name is irrelevant), and every candidate reading is verified by reproducing the module's own forward numerically before anything is served — a shape or activation outside support is refused with the reason, not mis-computed. new families with the same shapes need no code change.
 
-```
-python3 -m disagg.split --model ./ckpt --attn-device cuda:0 --ffn-device cuda:1
-```
+torch device split
 
-cpu / cuda / rocm / mps / npu (ascend via torch_npu) — probed, not
-assumed. mlx is not a torch device; it joins through the bridge.
+    python3 -m disagg.split --model ./ckpt --attn-device cuda:0 --ffn-device cuda:1
 
-## cross-runtime bridge (mlx worker)
+cpu, cuda, rocm, mps, npu (ascend via torch_npu). mlx is not a torch device, it joins through the bridge.
 
-```
-python3 -m disagg.mlx_worker --model ./ckpt --port 8940 &
-```
+cross-runtime bridge (mlx worker)
 
-```python
-from disagg.mlx_bridge import bridge_model, train_bridge_model, unbridge
-client, bridged = bridge_model(model, "127.0.0.1", 8940)        # inference
-client, bridged = train_bridge_model(model, "127.0.0.1", 8940)  # training
-loss.backward(); client.step(lr); torch_opt.step()              # split optimizer
-unbridge(bridged)
-```
+    python3 -m disagg.mlx_worker --model ./ckpt --port 8940 &
 
-attention stays in torch; the FFN math runs in mlx on the apple gpu.
-transport: socket, or shared memory (`transport="shm"`, ~5x faster at
-64 MiB). protocol in `disagg.serve`: JSON header + float32 bytes.
+attention runs in mlx too: bridge_attention(model, host, port) sends every rope-convention attention module (q/k/v/o projections, rotary applied with the block's own cos/sin, GQA, causal softmax) to the worker, and bridge_model sends the FFNs — use both to put the whole decoder on the worker. logits equal the torch run to fp tolerance and greedy tokens are identical (selftest 13). attention bridging is inference-only, the FFN side trains; masks and loaded kv caches fall back to the local torch module, and there is no kv-cache reuse through the worker — each step attends over the full prefix, correct but not faster for generation.
 
-## ORT/CoreML worker (the ANE path)
+for the FFNs: bridge_model(model, host, port) for inference; train_bridge_model, then loss.backward(), client.step(lr), torch_opt.step() for training. transport is a socket or shared memory (transport="shm", about 2-5x faster at 64 MiB). the protocol lives in disagg.serve: json header + float32 bytes, buffered reads.
 
-```
-python3 -m disagg.ort_worker --model ./ckpt --port 8941
-```
+pipelined_forward(model, ids, micro=k) micro-batches the batch dimension through a bridged model (bridge with connections=k so each in-flight chunk owns a connection, served concurrently by the worker): one chunk's attention overlaps another's FFN round trips. logits equal the monolithic batch forward to fp tolerance; the timing at selftest scale is reported honestly, not asserted, because per-request overhead dominates tiny matmuls. the overlap itself is proven by train-cluster's threaded pipeline.
 
-the FFN as a static-shape ONNX graph through ONNX Runtime's CoreML EP.
-CoreML places ops on the neural engine where it can — it decides, the
-worker reports the provider chain. inference only (no autograd through
-the EP). same wire protocol, so the bridge talks to it unchanged.
+ort/coreml worker (the ane path)
 
-## honest limits
+    python3 -m disagg.ort_worker --model ./ckpt --port 8941
 
-- tpu / qualcomm hexagon / amd XDNA adapters: not built — no hardware
-  here to verify them. npu (ascend) is routing + probe only.
-- llama-family FFNs only; other families are refused, not mis-computed.
-- apple's neural engine is reachable only through the CoreML EP.
+the FFN as a static-shape onnx graph through onnxruntime's coreml EP. coreml places ops on the neural engine where it can, it decides, the worker reports the provider chain. inference only. --provider qnn and --provider vitisai route to the qualcomm hexagon / amd xdna execution providers where that onnxruntime build and hardware exist.
 
-## verification (`python3 -m disagg.selftest`)
+placement optimizer
 
-1. cpu+cpu split: tokens + logits exactly equal
-2. cpu+mps split: logits agree to 6e-08 relative
-3. torch attention + mlx-worker FFN over a socket: logits 4e-08, greedy
-   tokens identical
-4. same proof over shared memory + 64 MiB transport benchmark
-   (shm ~5x socket on an m5 pro)
-5. training through the bridge: analytic backward == torch.autograd;
-   3-step split-optimizer run == monolithic (per-step losses and final
-   FFN weights)
-6. mlx-format checkpoint loading == torch mlp to 5e-10
-7. ORT/CoreML worker logits == monolithic to 6e-08
+    python3 -m disagg.placement --model ./ckpt
+    python3 -m disagg.placement --model ./ckpt --apply
+    python3 -m disagg.placement --model ./ckpt --memory-cap mps=536870912
 
-verified on apple m5 pro (cpu, mps, mlx, CoreML EP).
+probes every device with the checkpoint's own matmul shapes, the shuttle latency between each device pair, and the free memory. then it solves the attention/residual device globally and a per-layer FFN device assignment, minimizing the chained per-layer cost (attention + both shuttle legs + FFN) under per-device layer budgets from free memory ÷ FFN weight bytes. a small accelerator forces a mixed assignment, some layers' FFNs on the fast device and the rest on the host, and --apply runs it for real, mixed included. the selftest proves the solver returns the exact brute-force optimum of its measured table, never an infeasible assignment, and that mixed assignments compute correctly; measured full-model times are reported too, with the honest caveat that the probe ranks the op mix and at microsecond scale that ranking can flip versus the full model. --memory-cap overrides a device's usable bytes for shared machines.
 
-needs torch + transformers; mlx for the bridge, mlx-lm for mlx-format
-loading, onnxruntime + onnx for the ORT worker.
+built-in activations: silu, gelu (exact erf), gelu_tanh, relu. to add one, write a small python file that calls disagg.ffn.ffn_register_activation(name, mlx_act, mlx_derivative, probe=..., onnx=...) and start the workers with --extra that file: detection, the mlx worker (forward and analytic backward) and the ort worker (onnx composition) all pick it up. a genuinely new FFN shape needs a branch in the workers; the spec dict from detect_ffn is the interface. mlx-format checkpoint loading covers the llama family (save in torch format for the other families). tpu, qualcomm hexagon and amd xdna are probed and routed where their builds exist, npu (ascend) is routing and probe only. apple's neural engine is reachable only through the coreml EP, which computes the tanh-based gelu at fp16 precision (measured 3.8e-04 on logits against torch on a tiny gemma2; the cpu provider is exact). gpt-2-era dropout inside the FFN is torch-side policy the worker does not replicate.
+
+the wire protocol is json + little-endian float32 bytes on a socket, so any language can drive a worker: reference clients live in clients/node (javascript) and clients/go (go), both proven against the torch mlp by the selftest.
+
+needs torch + transformers, mlx for the bridge, mlx-lm for mlx-format loading, onnxruntime + onnx for the ort worker, node or go for the reference clients.
+
+selftest: python3 -m disagg.selftest

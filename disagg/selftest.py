@@ -14,6 +14,29 @@
      monolithic torch run — losses per step AND final weights
   8. the ORT worker: FFN through ONNX Runtime (CoreML EP where present),
      logits agree with the monolithic torch model
+  9. the placement optimizer: probes, solver == argmin of its own table,
+     applied split runs with the chosen assignment
+ 10. pipelined micro-batch forward: logits equal to the monolithic batch
+     forward; timing reported (per-request overhead dominates at
+     selftest scale — the overlap itself is proven by train-cluster's
+     threaded pipeline)
+ 11. the FFN support: detection is structural (projection shapes, not
+     names) with the activation identified by curve matching and every
+     reading verified against the module's own forward — proven with a
+     module using arbitrary names and a custom activation class; real
+     checkpoints across the mainstream shapes (gemma2, gpt-neox, gpt-2,
+     mpt) train through the bridge with losses and final FFN weights
+     equal to a monolithic run; --extra registers a non-builtin
+     activation (leaky_relu) and it works end to end on both workers
+ 12. cross-language clients: reference clients in node and go drive the
+     worker over the same socket protocol, outputs equal to the torch
+     mlp
+13. attention on mlx: q/k/v/o, rope with the shipped cos/sin, GQA and
+     causal softmax on the worker — module output, bridged logits,
+     greedy tokens, and attention+FFN both bridged all equal the torch
+     run; the placement optimizer solves the exact constrained optimum
+     (brute-force-checked) with per-device memory budgets and mixed
+     per-layer assignments that apply and compute correctly
 
 Run: python3 -m disagg.selftest
 """
@@ -49,11 +72,14 @@ def _wait_port(port: int, timeout: float = 60.0):
     raise TimeoutError(f"worker did not open port {port}")
 
 
-def _start_worker(module: str, ckpt: str, port: int, fmt: str = None):
+def _start_worker(module: str, ckpt: str, port: int, fmt: str = None,
+                  extra: list = None):
     cmd = [sys.executable, "-m", module, "--model", ckpt,
            "--port", str(port)]
     if fmt:  # only the mlx worker takes --format
         cmd += ["--format", fmt]
+    if extra:
+        cmd += extra
     return subprocess.Popen(
         cmd,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -274,6 +300,448 @@ def main():
         client.close()
         del model, ref
 
+        # ── 10. pipelined micro-batch forward ─────────────────────────
+        # its own fresh worker: the shared one above was TRAINED by the
+        # section-7 proof, so its FFN weights no longer match the ckpt
+        log("pipelined forward: micro-batches overlap the worker")
+        port10 = _free_port()
+        worker10 = _start_worker("disagg.mlx_worker", ckpt, port10,
+                                 fmt="torch")
+        _wait_port(port10)
+        try:
+            from disagg.mlx_bridge import pipelined_forward
+            model = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            ref_model = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            client, bridged = bridge_model(model, "127.0.0.1", port10,
+                                           connections=4)
+            ids = torch.randint(0, 512, (8, 64))
+            with torch.inference_mode():
+                ref = ref_model(input_ids=ids).logits
+                pipe = pipelined_forward(model, ids, micro=2)
+            d = (pipe - ref).abs().max().item()
+            assert d < 1e-4, d
+            with torch.inference_mode():
+                model(input_ids=ids)  # warmup
+                t0 = time.perf_counter()
+                model(input_ids=ids)
+                t_serial = time.perf_counter() - t0
+                pipelined_forward(model, ids, micro=2)  # warmup
+                t0 = time.perf_counter()
+                pipelined_forward(model, ids, micro=2)
+                t_pipe = time.perf_counter() - t0
+            # honest note: at selftest scale the per-request overhead
+            # dominates the tiny matmuls, so the timing is reported, not
+            # asserted — the overlap mechanism is the same one the
+            # train-cluster pipeline proves at 1.4x
+            print(f"  OK (logits equal to {d:.2e}; timing reported "
+                  f"not asserted: serial {t_serial*1000:.1f}ms vs "
+                  f"pipelined {t_pipe*1000:.1f}ms at this scale)")
+            client.close()
+            del model, ref_model
+        finally:
+            worker10.terminate()
+            worker10.wait(timeout=10)
+
+        # ── 11. the FFN styles: every mainstream shape trains identically ──
+        log("ffn styles: gemma2, gpt-neox, gpt-2, mpt")
+        from disagg.ffn import detect_ffn, find_ffn, is_conv1d
+
+        def _ffn_train(name, build, layers_of):
+            zdir = os.path.join(td, name)
+            torch.manual_seed(11)
+            build().save_pretrained(zdir)
+            zport = _free_port()
+            zk = _start_worker("disagg.mlx_worker", zdir, zport,
+                               fmt="torch")
+            _wait_port(zport)
+            try:
+                model = AutoModelForCausalLM.from_pretrained(zdir)
+                model.train()
+                monolith = AutoModelForCausalLM.from_pretrained(zdir)
+                monolith.train()
+                client, _ = train_bridge_model(model, "127.0.0.1",
+                                               zport)
+                ffn_ids = set()
+                for layer in layers_of(monolith):
+                    m, _ = find_ffn(layer)
+                    ffn_ids.update(id(p) for p in m.parameters())
+                torch_opt = torch.optim.AdamW(
+                    [p for p in model.parameters()
+                     if id(p) not in ffn_ids], lr=1e-4)
+                mopt = torch.optim.AdamW(monolith.parameters(),
+                                         lr=1e-4)
+                g = torch.Generator().manual_seed(3)
+                zids = torch.randint(0, 512, (2, 16), generator=g)
+                losses_b, losses_m = [], []
+                for _ in range(2):
+                    loss = model(input_ids=zids,
+                                 labels=zids.clone()).loss
+                    loss.backward()
+                    client.step(1e-4)
+                    torch_opt.step()
+                    torch_opt.zero_grad(set_to_none=True)
+                    model.zero_grad(set_to_none=True)
+                    losses_b.append(loss.item())
+                    loss2 = monolith(input_ids=zids,
+                                     labels=zids.clone()).loss
+                    loss2.backward()
+                    mopt.step()
+                    mopt.zero_grad(set_to_none=True)
+                    losses_m.append(loss2.item())
+                assert all(abs(a - b) < 2e-3
+                           for a, b in zip(losses_b, losses_m)), \
+                    (name, losses_b, losses_m)
+                mlp, _ = find_ffn(layers_of(monolith)[0])
+                spec = detect_ffn(mlp, monolith.config)
+                wkeys = client.get_weights(0)
+                worst = 0.0
+                for k in ("gate", "up", "down"):
+                    if spec.get(k) is None or k not in wkeys:
+                        continue
+                    mod = getattr(mlp, spec[k])
+                    ww = wkeys[k]
+                    if is_conv1d(mod):
+                        ww = ww.T.contiguous()
+                    worst = max(worst, (ww - mod.weight.detach())
+                                .abs().max().item())
+                    if getattr(mod, "bias", None) is not None \
+                            and f"b_{k}" in wkeys:
+                        worst = max(worst, (wkeys[f"b_{k}"] -
+                                            mod.bias.detach())
+                                    .abs().max().item())
+                assert worst < 5e-3, (name, worst)
+                client.close()
+                return (spec["shape"], spec["act"], losses_b, worst)
+            finally:
+                zk.terminate()
+                zk.wait(timeout=10)
+
+        from transformers import (AutoModelForCausalLM, GPT2Config,
+                                  GPT2LMHeadModel, Gemma2Config,
+                                  Gemma2ForCausalLM, GPTNeoXConfig,
+                                  GPTNeoXForCausalLM, MptConfig,
+                                  MptForCausalLM)
+
+        r = _ffn_train("gemma2", lambda: Gemma2ForCausalLM(Gemma2Config(
+            vocab_size=512, hidden_size=32, num_hidden_layers=2,
+            num_attention_heads=4, num_key_value_heads=4,
+            intermediate_size=64, head_dim=8)), lambda m: m.model.layers)
+        print(f"  OK (gemma2 gated+{r[1]}: losses {r[2]} == monolithic, "
+              f"final FFN weights {r[3]:.2e})")
+        r = _ffn_train("gpt-neox", lambda: GPTNeoXForCausalLM(
+            GPTNeoXConfig(vocab_size=512, hidden_size=32,
+                          num_hidden_layers=2, num_attention_heads=4,
+                          intermediate_size=64, hidden_act="gelu")),
+            lambda m: m.gpt_neox.layers)
+        print(f"  OK (gpt-neox {r[0]}+{r[1]}+bias: losses {r[2]} == "
+              f"monolithic, final FFN weights {r[3]:.2e})")
+        # gpt-2: Conv1D mlps (transposed into Linear layout at load) —
+        # dropout disabled: gpt-2-era FFN dropout is torch-side policy
+        # the worker does not replicate
+        r = _ffn_train("gpt2", lambda: GPT2LMHeadModel(GPT2Config(
+            vocab_size=512, n_embd=32, n_layer=2, n_head=4,
+            resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0)),
+            lambda m: m.transformer.h)
+        print(f"  OK (gpt-2 {r[0]}+{r[1]}+Conv1D+bias: losses {r[2]} == "
+              f"monolithic, final FFN weights {r[3]:.2e})")
+        # mpt: the ffn lives at layer.ffn and folds the residual add in
+        r = _ffn_train("mpt", lambda: MptForCausalLM(MptConfig(
+            vocab_size=512, d_model=32, n_layers=2, n_heads=4,
+            expansion_ratio=4, resid_pdrop=0.0)),
+            lambda m: m.transformer.blocks)
+        print(f"  OK (mpt {r[0]}+{r[1]}+residual-arg: losses {r[2]} == "
+              f"monolithic, final FFN weights {r[3]:.2e})")
+
+        # detection is structural, not a name table: a module with
+        # arbitrary projection names, an arbitrary attribute, and a
+        # custom activation class (numerically gelu_tanh) is detected
+        # and its composed formula verified against its own forward
+        import torch.nn as nn
+        from disagg.ffn import _compose_torch, detect_ffn, find_ffn
+
+        class _CustomAct(nn.Module):
+            def forward(self, z):
+                return 0.5 * z * (1.0 + torch.tanh(
+                    0.7978845608028654 * (z + 0.044715 * z ** 3)))
+
+        class _WeirdFFN(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj_a = nn.Linear(32, 64, bias=False)
+                self.proj_b = nn.Linear(32, 64, bias=False)
+                self.proj_c = nn.Linear(64, 32, bias=True)
+                self.nonlinearity = _CustomAct()
+
+            def forward(self, x):
+                return self.proj_c(self.nonlinearity(self.proj_a(x))
+                                   * self.proj_b(x))
+
+        class _WeirdLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sub_block = _WeirdFFN()
+                self.other = nn.LayerNorm(32)
+
+        torch.manual_seed(0)
+        wmod, wattr = find_ffn(_WeirdLayer())
+        wspec = detect_ffn(wmod)
+        assert (wspec["shape"], wspec["act"]) == ("gated", "gelu_tanh")
+        assert wspec["gate"] == "proj_a" and wspec["up"] == "proj_b" \
+            and wspec["down"] == "proj_c" and wattr == "sub_block"
+        wspec2 = dict(wspec)
+        wspec2["act_module"] = wmod.nonlinearity
+        wx = torch.randn(2, 3, 32)
+        assert torch.allclose(wmod(wx), _compose_torch(wmod, wspec2, wx),
+                              atol=1e-5)
+        print("  OK (structural detection: arbitrary names + custom "
+              "activation class, gate/up resolved by verification)")
+
+        # --extra: a real neox checkpoint with leaky_relu (not a
+        # built-in) trains through the worker once the activation is
+        # registered in a user file — the extension path, proven
+        # end to end
+        extra_file = os.path.join(td, "extra_ffn.py")
+        with open(extra_file, "w") as f:
+            f.write(
+                "import numpy as np\n"
+                "from disagg.ffn import ffn_register_activation\n"
+                "ALPHA = 0.01\n"
+                "def act(z):\n"
+                "    return z * (z > 0) + ALPHA * z * (z <= 0)\n"
+                "def act_prime(z):\n"
+                "    return (z > 0) + ALPHA * (z <= 0)\n"
+                "def probe(z):\n"
+                "    return np.where(z > 0, z, ALPHA * z)\n"
+                "def onnx_act(nodes, z, out, tag, inits):\n"
+                "    from onnx import helper\n"
+                "    nodes.append(helper.make_node(\n"
+                "        'LeakyRelu', [z], [out], alpha=ALPHA))\n"
+                "ffn_register_activation('leaky_relu', act, act_prime,\n"
+                "                    probe=probe, onnx=onnx_act)\n")
+
+        def _neox_leaky():
+            return GPTNeoXForCausalLM(GPTNeoXConfig(
+                vocab_size=512, hidden_size=32, num_hidden_layers=2,
+                num_attention_heads=4, intermediate_size=64,
+                hidden_act="leaky_relu"))
+
+        ldir = os.path.join(td, "neox_leaky")
+        torch.manual_seed(11)
+        _neox_leaky().save_pretrained(ldir)
+        lport = _free_port()
+        lk = _start_worker("disagg.mlx_worker", ldir, lport,
+                           fmt="torch", extra=["--extra", extra_file])
+        _wait_port(lport)
+        try:
+            lref = AutoModelForCausalLM.from_pretrained(ldir).eval()
+            lmlp = lref.gpt_neox.layers[0].mlp
+            lx = torch.randn(2, 5, 32)
+            ldy = torch.randn(2, 5, 32)
+            with torch.inference_mode():
+                ly = lmlp(lx)
+            from disagg.mlx_bridge import MLXFFNClient
+            lclient = MLXFFNClient("127.0.0.1", lport)
+            lyw = lclient.fwd(0, lx)
+            ldxw = lclient.bwd(0, ldy)
+            lclient.close()
+            assert (lyw - ly).abs().max().item() < 1e-4
+            lxg = lx.clone().requires_grad_(True)
+            lyy = lmlp(lxg)
+            ldx = torch.autograd.grad(lyy, lxg, ldy)[0]
+            assert (ldxw - ldx).abs().max().item() < 1e-4
+            print("  OK (--extra: neox with leaky_relu, worker fwd "
+                  "+ analytic bwd == torch)")
+        finally:
+            lk.terminate()
+            lk.wait(timeout=10)
+
+        # the ort worker composes a registered non-builtin activation
+        # in onnx too
+        # the bridge detects torch-side too, so this process needs the
+        # registration as well as the workers
+        from disagg.ffn import load_extra
+        load_extra(extra_file)
+        lport2 = _free_port()
+        lk2 = _start_worker("disagg.ort_worker", ldir, lport2,
+                            extra=["--extra", extra_file,
+                                   "--provider", "cpu"])
+        _wait_port(lport2)
+        try:
+            lom = AutoModelForCausalLM.from_pretrained(ldir).eval()
+            lids = torch.randint(0, 512, (1, 8))
+            with torch.inference_mode():
+                loref = lom(input_ids=lids).logits.clone()
+                loc, _ = bridge_model(lom, "127.0.0.1", lport2)
+                logot = lom(input_ids=lids).logits
+            dmax = (logot - loref).abs().max().item()
+            assert dmax < 1e-4, dmax
+            loc.close()
+            print(f"  OK (--extra through ort: leaky_relu onnx "
+                  f"composition, logits max abs diff {dmax:.2e})")
+        finally:
+            lk2.terminate()
+            lk2.wait(timeout=10)
+
+        # the ort worker composes the same styles in onnx: one dense and
+        # one gated non-silu family prove the graph builder
+        for oname, obuild in [
+                ("gpt-neox", lambda: GPTNeoXForCausalLM(GPTNeoXConfig(
+                    vocab_size=512, hidden_size=32, num_hidden_layers=2,
+                    num_attention_heads=4, intermediate_size=64,
+                    hidden_act="gelu"))),
+                ("gemma2", lambda: Gemma2ForCausalLM(Gemma2Config(
+                    vocab_size=512, hidden_size=32, num_hidden_layers=2,
+                    num_attention_heads=4, num_key_value_heads=4,
+                    intermediate_size=64, head_dim=8)))]:
+            odir = os.path.join(td, f"ort_{oname}")
+            torch.manual_seed(5)
+            obuild().save_pretrained(odir)
+            oport = _free_port()
+            # cpu provider: asserts the onnx graph composition exactly.
+            # coreml runs the same graph at fp16 precision on the
+            # tanh-based gelu (measured 3.8e-04 on logits) — the EP's
+            # decision, not a graph error
+            ok = _start_worker("disagg.ort_worker", odir, oport,
+                               extra=["--provider", "cpu"])
+            _wait_port(oport)
+            try:
+                om = AutoModelForCausalLM.from_pretrained(odir).eval()
+                oids = torch.randint(0, 512, (1, 8))
+                with torch.inference_mode():
+                    oref = om(input_ids=oids).logits
+                    oclient, _ = bridge_model(om, "127.0.0.1", oport)
+                    ogot = om(input_ids=oids).logits
+                dmax = (ogot - oref).abs().max().item()
+                assert dmax < 1e-4, (oname, dmax)
+                oclient.close()
+                print(f"  OK (ort worker, {oname} through onnx: logits "
+                      f"max abs diff {dmax:.2e})")
+            finally:
+                ok.terminate()
+                ok.wait(timeout=10)
+
+        # ── 12. cross-language clients ────────────────────────────────
+        # the protocol is json + float32 on a socket: any language can
+        # speak it. reference clients in node and go prove it
+        log("cross-language clients (node, go)")
+        import numpy as np
+        cport = _free_port()
+        ck = _start_worker("disagg.mlx_worker", ckpt, cport, fmt="torch")
+        _wait_port(cport)
+        try:
+            cref = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            cmlp = cref.model.layers[0].mlp
+            cx = torch.randn(2, 5, 32)
+            cy = cmlp(cx).detach().numpy()
+            cin = os.path.join(td, "client_in.f32")
+            cx.numpy().tofile(cin)
+            root = os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))
+            for lang, cmd in [
+                    ("node", ["node", os.path.join(
+                        root, "clients", "node", "ffn_client.js")]),
+                    ("go", ["go", "run", os.path.join(
+                        root, "clients", "go", "ffn_client.go")])]:
+                cout = os.path.join(td, f"client_out_{lang}.f32")
+                rr = subprocess.run(
+                    cmd + ["--host", "127.0.0.1", "--port", str(cport),
+                           "--layer", "0", "--shape", "2,5,32",
+                           "--input", cin, "--output", cout],
+                    capture_output=True, text=True, timeout=120)
+                assert rr.returncode == 0, (lang, rr.stderr)
+                got = np.fromfile(cout, dtype=np.float32) \
+                    .reshape(2, 5, 32)
+                dmax = float(np.abs(got - cy).max())
+                assert dmax < 1e-4, (lang, dmax)
+                print(f"  OK ({lang} client: worker FFN output == torch "
+                      f"mlp to {dmax:.2e})")
+        finally:
+            ck.terminate()
+            ck.wait(timeout=10)
+
+        # ── 13. attention on mlx ──────────────────────────────────────
+        # the bridge's sibling: q/k/v/o projections, rope with the
+        # block's own cos/sin, GQA and causal softmax run on the worker
+        log("attention on mlx (rope convention)")
+        aport = _free_port()
+        ak = _start_worker("disagg.mlx_worker", ckpt, aport,
+                           fmt="torch")
+        _wait_port(aport)
+        try:
+            from disagg.mlx_bridge import (bridge_attention,
+                                           bridge_model)
+            amodel = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            aref = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            aclient, abridged = bridge_attention(
+                amodel, "127.0.0.1", aport)
+            h = torch.randn(2, 5, 32)
+            cos, sin = aref.model.rotary_emb(
+                h, position_ids=torch.arange(5).unsqueeze(0))
+            with torch.inference_mode():
+                y_local = aref.model.layers[0].self_attn(
+                    h, position_embeddings=(cos, sin))
+                y_shim = amodel.model.layers[0].self_attn(
+                    h, position_embeddings=(cos, sin))
+            if isinstance(y_local, tuple):
+                y_local = y_local[0]
+            if isinstance(y_shim, tuple):
+                y_shim = y_shim[0]
+            d1 = (y_shim - y_local).abs().max().item()
+            assert d1 < 1e-4, d1
+            aids = torch.randint(0, 512, (2, 16))
+            with torch.inference_mode():
+                y_ref = aref(input_ids=aids).logits
+                y_attn = amodel(input_ids=aids).logits
+            d2 = (y_attn - y_ref).abs().max().item()
+            assert d2 < 1e-4, d2
+
+            def _greedy(m):
+                cur = torch.tensor([[1, 2, 3]])
+                toks = []
+                for _ in range(6):
+                    with torch.inference_mode():
+                        nxt = m(input_ids=cur).logits[0, -1] \
+                            .argmax().item()
+                    toks.append(nxt)
+                    cur = torch.cat([cur, torch.tensor([[nxt]])],
+                                    dim=1)
+                return toks
+            toks_a = _greedy(amodel)
+            toks_r = _greedy(aref)
+            assert toks_a == toks_r, (toks_a, toks_r)
+            # both halves on the worker at once
+            aclient2, _ = bridge_model(amodel, "127.0.0.1", aport)
+            with torch.inference_mode():
+                y_both = amodel(input_ids=aids).logits
+            d3 = (y_both - y_ref).abs().max().item()
+            assert d3 < 1e-4, d3
+            aclient.close()
+            aclient2.close()
+            print(f"  OK (module {d1:.2e}; attn-bridged logits "
+                  f"{d2:.2e}; greedy tokens identical; attn+ffn "
+                  f"both bridged {d3:.2e})")
+
+            # unsupported conventions refuse with the reason
+            from disagg.ffn import detect_attn
+            try:
+                neox_m = GPTNeoXForCausalLM(GPTNeoXConfig(
+                    vocab_size=512, hidden_size=32,
+                    num_hidden_layers=2, num_attention_heads=4,
+                    intermediate_size=64, hidden_act="gelu"))
+                detect_attn(neox_m.gpt_neox.layers[0].attention,
+                            neox_m.config)
+                raise AssertionError("neox attention should refuse")
+            except SystemExit as e:
+                # neox fuses q/k/v into one matrix — that is the
+                # refusal reason this build gives
+                assert "fused" in str(e) or "position_embeddings" \
+                    in str(e), e
+            print("  OK (unsupported attention conventions refused "
+                  "with the reason, not mis-computed)")
+        finally:
+            ak.terminate()
+            ak.wait(timeout=10)
+
         # ── 5. mlx-format weight loading (numpy arrays now) ───────────
         log("mlx-format checkpoint loading path")
         try:
@@ -307,6 +775,11 @@ def main():
         worker.wait(timeout=10)
 
     _ort_section(td, ckpt, ids)
+
+    # ── 9. placement optimizer (prints its own section header) ───────
+    from disagg.placement import self_test as placement_selftest
+    placement_selftest()
+
     _finish()
 
 

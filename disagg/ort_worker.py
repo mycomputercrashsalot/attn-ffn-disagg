@@ -10,11 +10,17 @@ shape) request, cached — static shapes are what the ANE wants, so the
 worker does the shape bucketing), and the output matches the torch mlp
 to fp tolerance (the selftest checks it).
 
-The FFN graph is hand-built from MatMul/Sigmoid/Mul ops rather than
-exported through torch.onnx — three GEMMs and a silu do not need an
-exporter roulette, and a hand-built proto is deterministic:
+The FFN graph is hand-built from MatMul/Add/Sigmoid/Erf/Tanh/Mul ops
+rather than exported through torch.onnx — a couple of GEMMs and an
+activation do not need an exporter roulette, and a hand-built proto is
+deterministic. disagg.ffn picks the shape and activation:
 
     g = X @ Wg^T ;  u = X @ Wu^T ;  h = silu(g) * u ;  Y = h @ Wd^T
+
+for gated families (silu, gelu or gelu_tanh), or the dense
+    u = X @ Wu^T ;  h = act(u) ;  Y = h @ Wd^T
+for the neox/falcon/mpt/gpt-2 lineage, with biases where the family
+has them.
 
 Inference only: the CoreML EP has no autograd, so bwd/step/get come back
 over the wire as errors with that reason (use disagg.mlx_worker to
@@ -32,15 +38,16 @@ def log(msg: str):
     print(f"[ort_worker] {msg}", flush=True)
 
 
-def build_ffn_graph(wg, wu, wd, shape):
-    """One static-shape ONNX model for a llama-family FFN. Weights arrive
-    as numpy (out, in); initializers are pre-transposed for MatMul."""
+def build_ffn_graph(entry, shape):
+    """One static-shape ONNX model for an FFN. entry is the loaded
+    layer dict (spec + weights); weights arrive as numpy (out, in),
+    initializers are pre-transposed for MatMul."""
     import numpy as np
     import onnx
     from onnx import TensorProto, helper
 
+    spec = entry["spec"]
     B, S, H = shape
-    I = wg.shape[0]
     X = helper.make_tensor_value_info("X", TensorProto.FLOAT, [B, S, H])
     Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [B, S, H])
 
@@ -49,21 +56,54 @@ def build_ffn_graph(wg, wu, wd, shape):
                                arr.astype(np.float32).tobytes(), raw=True)
         return t
 
-    inits = [init("WgT", wg.T.copy()), init("WuT", wu.T.copy()),
-             init("WdT", wd.T.copy())]
+    inits = [init("WuT", entry["up"].T.copy()),
+             init("WdT", entry["down"].T.copy())]
+    if spec["shape"] == "gated":
+        inits.append(init("WgT", entry["gate"].T.copy()))
 
     def node(op, inputs, output):
         return helper.make_node(op, inputs, [output])
 
-    nodes = [
-        node("MatMul", ["X", "WgT"], "g"),
-        node("MatMul", ["X", "WuT"], "u"),
-        node("Sigmoid", ["g"], "sig"),
-        node("Mul", ["g", "sig"], "silu"),
-        node("Mul", ["silu", "u"], "h"),
-        node("MatMul", ["h", "WdT"], "Y"),
-    ]
-    graph = helper.make_graph(nodes, "llama-ffn", [X], [Y], inits)
+    from .ffn import ACTIVATIONS
+    onnx_act = ACTIVATIONS[spec["act"]].get("onnx")
+    if onnx_act is None:
+        raise SystemExit(
+            f"ERROR: activation {spec['act']!r} has no onnx "
+            f"composition registered — the ort worker refuses rather "
+            f"than mis-computing")
+
+    def act_nodes(z, out, tag):
+        """z -> out through the spec's activation, composed from the
+        registry's onnx builder (appends to nodes/inits directly)."""
+        onnx_act(nodes, z, out, tag, inits)
+
+    nodes = [node("MatMul", ["X", "WuT"], "u_raw")]
+    if "b_up" in entry:
+        inits.append(init("bu", entry["b_up"]))
+        nodes.append(node("Add", ["u_raw", "bu"], "u"))
+    else:
+        nodes.append(node("Identity", ["u_raw"], "u"))
+
+    if spec["shape"] == "gated":
+        nodes.append(node("MatMul", ["X", "WgT"], "g_raw"))
+        if "b_gate" in entry:
+            inits.append(init("bg", entry["b_gate"]))
+            nodes.append(node("Add", ["g_raw", "bg"], "g"))
+        else:
+            nodes.append(node("Identity", ["g_raw"], "g"))
+        act_nodes("g", "ag", "g")
+        nodes.append(node("Mul", ["ag", "u"], "h"))
+    else:
+        act_nodes("u", "h", "u")
+
+    nodes.append(node("MatMul", ["h", "WdT"], "y_raw"))
+    if "b_down" in entry:
+        inits.append(init("bd", entry["b_down"]))
+        nodes.append(node("Add", ["y_raw", "bd"], "Y"))
+    else:
+        nodes.append(node("Identity", ["y_raw"], "Y"))
+
+    graph = helper.make_graph(nodes, "ffn", [X], [Y], inits)
     model = helper.make_model(
         graph, opset_imports=[helper.make_opsetid("", 16)],
         producer_name="attn-ffn-disagg")
@@ -75,26 +115,38 @@ class Worker:
     """The ORT compute core: fwd only, one compiled session per
     (layer, shape) bucket, compiled lazily on first use."""
 
-    def __init__(self, ffns_np: dict):
+    PROVIDERS = {"coreml": "CoreMLExecutionProvider",
+                 "qnn": "QNNExecutionProvider",
+                 "vitisai": "VitisAIExecutionProvider",
+                 "cpu": "CPUExecutionProvider"}
+
+    def __init__(self, ffns_np: dict, provider: str = "coreml"):
         import onnxruntime as ort
         self.ffns = ffns_np
         self.sessions = {}
         self.ort = ort
-        # honest report of what this build can actually use
+        # honest report of what this build can actually use: the chosen
+        # provider must exist in this onnxruntime build, and the NPU-class
+        # ones (qnn, vitisai) need their hardware too
+        wanted = self.PROVIDERS[provider]
         available = ort.get_available_providers()
-        self.providers = [p for p in ("CoreMLExecutionProvider",
-                                      "CPUExecutionProvider")
-                          if p in available]
-        if "CoreMLExecutionProvider" not in self.providers:
-            log("WARNING: CoreML EP not in this onnxruntime build; "
-                "serving on CPU EP")
+        if wanted not in available:
+            raise SystemExit(
+                f"ERROR: provider '{provider}' ({wanted}) not in this "
+                f"onnxruntime build; available: {available}")
+        self.providers = [wanted]
+        if "CPUExecutionProvider" in available:
+            self.providers.append("CPUExecutionProvider")
+        if wanted != "CPUExecutionProvider":
+            log(f"provider {wanted} active — placement beyond that is "
+                f"the EP's runtime decision, reported not claimed")
 
     def fwd(self, layer: int, x):
         key = (layer, tuple(x.shape))
         if key not in self.sessions:
             w = self.ffns[layer]
             self.sessions[key] = self.ort.InferenceSession(
-                build_ffn_graph(w["gate"], w["up"], w["down"], x.shape),
+                build_ffn_graph(w, x.shape),
                 providers=self.providers)
         return self.sessions[key].run(["Y"], {"X": x})[0]
 
@@ -117,15 +169,28 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True,
                     help="torch-format checkpoint dir (HF)")
+    ap.add_argument("--extra", default=None,
+                    help="python file loaded at startup; call "
+                         "disagg.ffn.register_activation(...) in "
+                         "it to add activations before detection")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8941)
+    ap.add_argument("--provider", default="coreml",
+                    choices=sorted(Worker.PROVIDERS),
+                    help="onnxruntime execution provider: coreml (apple, "
+                    "ANE-capable), qnn (qualcomm hexagon), vitisai (amd "
+                    "XDNA), cpu")
     args = ap.parse_args()
 
+    if args.extra:
+        from .ffn import load_extra
+        load_extra(args.extra)
     from .mlx_worker import load_ffn_weights
     ffns = load_ffn_weights(args.model, "torch")
-    worker = Worker(ffns)
+    worker = Worker(ffns, provider=args.provider)
 
-    n_params = sum(w.size for d in ffns.values() for w in d.values())
+    n_params = sum(w.size for d in ffns.values()
+                   for k, w in d.items() if k != "spec")
     log(f"serving {len(ffns)} FFN layers ({n_params/1e6:.1f}M params) on "
         f"{args.host}:{args.port}; provider chain: {worker.providers} "
         f"(CoreML decides ANE vs GPU vs CPU per op); static-shape "

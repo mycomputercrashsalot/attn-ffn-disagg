@@ -28,8 +28,45 @@ the reason over the wire.
 import json
 
 
+class ConnReader:
+    """Buffered reader for one socket: header lines and exact-length
+    bodies without a syscall per byte (the byte-at-a-time version cost
+    more than the compute it was framing)."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.buf = b""
+
+    def line(self) -> bytes:
+        """One newline-terminated header line (newline included);
+        None on clean close."""
+        while b"\n" not in self.buf:
+            chunk = self.conn.recv(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line + b"\n"
+
+    def exact(self, n: int) -> bytes:
+        # collect-and-join: a += loop would copy megabytes per chunk
+        if len(self.buf) >= n:
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+        chunks = [self.buf]
+        need = n - len(self.buf)
+        while need > 0:
+            chunk = self.conn.recv(min(65536, need))
+            if not chunk:
+                raise ConnectionError("peer closed mid-frame")
+            chunks.append(chunk)
+            need -= len(chunk)
+        self.buf = b""
+        return b"".join(chunks)
+
+
 def recv_line(conn) -> bytes:
-    """Read one newline-terminated header line; None on clean close."""
+    """Unbuffered one-line read (kept for callers without a reader)."""
     line = b""
     while not line.endswith(b"\n"):
         chunk = conn.recv(1)
@@ -74,6 +111,25 @@ def dispatch(worker, frame: bytes) -> bytes:
         if op == "ping":
             tensors = [(np.frombuffer(body, dtype="<f4").copy(),
                         list(np.frombuffer(body, dtype="<f4").shape))]
+        elif op == "fwd" and req.get("part") == "attn":
+            # attention: three tensors in (x, cos, sin), one out
+            got = []
+            off = 0
+            for sh in req["shapes"]:
+                n = 1
+                for d in sh:
+                    n *= d
+                got.append(np.frombuffer(
+                    body, dtype="<f4", count=n, offset=off)
+                    .copy().reshape(sh))
+                off += n * 4
+            y = worker.attn_fwd(req["layer"], *got)
+            tensors = [_tensor(y)]
+        elif op == "bwd" and req.get("part") == "attn":
+            raise RuntimeError(
+                "attention bridging is inference-only — no attention "
+                "autograd on the worker; FFNs train through the ffn "
+                "part")
         elif op == "fwd":
             x = np.frombuffer(body, dtype="<f4").reshape(req["shape"])
             y = worker.fwd(req["layer"], x)
@@ -87,8 +143,7 @@ def dispatch(worker, frame: bytes) -> bytes:
             tensors = [(np.ones((1,), dtype=np.float32), [1])]
         elif op == "get":
             ws = worker.get(req["layer"])
-            tensors = [_tensor(ws["gate"]), _tensor(ws["up"]),
-                       _tensor(ws["down"])]
+            tensors = [_tensor(ws[k]) for k in ws]
         elif op == "zero":
             worker.zero()
             tensors = [(np.ones((1,), dtype=np.float32), [1])]
@@ -99,14 +154,17 @@ def dispatch(worker, frame: bytes) -> bytes:
             + b"\n"
 
     out = b"".join(t for t, _ in tensors)
-    return json.dumps({"tensors": [s for _, s in tensors]}).encode() \
-        + b"\n" + out
+    hdr = {"tensors": [s for _, s in tensors]}
+    if op == "get":
+        hdr["keys"] = list(ws)
+    return json.dumps(hdr).encode() + b"\n" + out
 
 
 def serve_connection(conn, worker):
     """Serve one client: socket framing, or shm after a handshake line."""
+    reader = ConnReader(conn)
     while True:
-        line = recv_line(conn)
+        line = reader.line()
         if line is None:
             return
         try:
@@ -124,7 +182,17 @@ def serve_connection(conn, worker):
             finally:
                 shm.close()
             return
-        # plain socket request: the header line is already read
-        n = body_bytes(req.get("shape", []))
-        body = recv_exact(conn, n) if n else b""
+        # plain socket request: the header line is already read.
+        # attention requests carry several tensors ("shapes"); ffns one
+        # ("shape")
+        if req.get("part") == "attn":
+            n = 0
+            for sh in req.get("shapes", []):
+                m = 1
+                for d in sh:
+                    m *= d
+                n += m * 4
+        else:
+            n = body_bytes(req.get("shape", []))
+        body = reader.exact(n) if n else b""
         conn.sendall(dispatch(worker, line + body))
