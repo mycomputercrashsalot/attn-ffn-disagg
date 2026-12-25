@@ -37,6 +37,18 @@
      run; the placement optimizer solves the exact constrained optimum
      (brute-force-checked) with per-device memory budgets and mixed
      per-layer assignments that apply and compute correctly
+14. attention conventions: fused qkv (gpt-neox per-head split, gpt-2
+     block split, both resolved by the numeric verification) and
+     absolute-position families bridge correctly; alibi is refused by
+     the composed-forward verification rather than mis-computed
+15. attention training: the analytic vjp (projections, rope transpose,
+     GQA, causal softmax) runs on the worker — attention-only and the
+     whole decoder (attention + FFN) train to losses and weights equal
+     the monolithic run
+16. kv cache: the worker keeps the kv history per generation session
+     (the shim mirrors new k/v into the caller's cache) — greedy
+     tokens equal torch-cache and full recompute, and cached decode is
+     faster than re-shipping the prefix every step
 
 Run: python3 -m disagg.selftest
 """
@@ -720,27 +732,241 @@ def main():
             print(f"  OK (module {d1:.2e}; attn-bridged logits "
                   f"{d2:.2e}; greedy tokens identical; attn+ffn "
                   f"both bridged {d3:.2e})")
-
-            # unsupported conventions refuse with the reason
-            from disagg.ffn import detect_attn
-            try:
-                neox_m = GPTNeoXForCausalLM(GPTNeoXConfig(
-                    vocab_size=512, hidden_size=32,
-                    num_hidden_layers=2, num_attention_heads=4,
-                    intermediate_size=64, hidden_act="gelu"))
-                detect_attn(neox_m.gpt_neox.layers[0].attention,
-                            neox_m.config)
-                raise AssertionError("neox attention should refuse")
-            except SystemExit as e:
-                # neox fuses q/k/v into one matrix — that is the
-                # refusal reason this build gives
-                assert "fused" in str(e) or "position_embeddings" \
-                    in str(e), e
-            print("  OK (unsupported attention conventions refused "
-                  "with the reason, not mis-computed)")
+            # unsupported conventions are refused with the reason —
+            # proven in section 14 (fused qkv now bridges; alibi is
+            # the refusal case)
         finally:
             ak.terminate()
             ak.wait(timeout=10)
+
+        # ── 14. attention conventions: fused qkv, no rope, and the
+        # numeric verification that refuses alibi ────────────────────
+        log("attention conventions (fused qkv, absolute positions)")
+        neox_d = os.path.join(td, "neox14")
+        GPTNeoXForCausalLM(GPTNeoXConfig(
+            vocab_size=512, hidden_size=32, num_hidden_layers=2,
+            num_attention_heads=4, intermediate_size=64,
+            hidden_act="gelu")).save_pretrained(neox_d)
+        gpt2_d = os.path.join(td, "gpt2_14")
+        GPT2LMHeadModel(GPT2Config(
+            vocab_size=512, n_embd=32, n_layer=2, n_head=4,
+            resid_pdrop=0.0, embd_pdrop=0.0,
+            attn_pdrop=0.0)).save_pretrained(gpt2_d)
+
+        for name, d_ in (("gpt-neox", neox_d), ("gpt-2", gpt2_d)):
+            port = _free_port()
+            proc = _start_worker("disagg.mlx_worker", d_, port,
+                                 fmt="torch")
+            _wait_port(port)
+            try:
+                from disagg.mlx_bridge import (bridge_attention,
+                                               unbridge_attention)
+                m_ = AutoModelForCausalLM.from_pretrained(d_).eval()
+                r_ = AutoModelForCausalLM.from_pretrained(d_).eval()
+                cl_, br_ = bridge_attention(m_, "127.0.0.1", port)
+                ids = torch.randint(0, 512, (2, 12))
+                with torch.inference_mode():
+                    y_ref = r_(input_ids=ids).logits
+                    y = m_(input_ids=ids).logits
+                dm = (y - y_ref).abs().max().item()
+                assert dm < 1e-4, (name, dm)
+                unbridge_attention(br_)
+                cl_.close()
+                print(f"  OK ({name} attention on mlx: fused-qkv split "
+                      f"resolved by verification, logits == monolithic "
+                      f"to {dm:.2e})")
+            finally:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+        # alibi (mpt) is structurally identical to fused neox — the
+        # composed-forward verification must refuse it, in process
+        from disagg.mlx_worker import load_attn_weights
+        mpt_m = MptForCausalLM(MptConfig(
+            vocab_size=512, d_model=32, n_layers=2, n_heads=4,
+            expansion_ratio=4))
+        try:
+            load_attn_weights(mpt_m, mpt_m.transformer.blocks)
+            raise AssertionError("alibi attention should be refused")
+        except SystemExit as e:
+            assert "refusing" in str(e) or "reproduce" in str(e), e
+        print("  OK (alibi refused by the composed-forward "
+              "verification, not mis-computed)")
+
+        # ── 15. attention training through mlx ────────────────────────
+        log("attention training (analytic vjp on the worker)")
+
+        def _train_run(model, steps=3, client=None):
+            losses = []
+            opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            for _ in range(steps):
+                out = model(input_ids=ids3, labels=ids3)
+                out.loss.backward()
+                if client is not None:
+                    client.step(1e-3)
+                opt.step()
+                opt.zero_grad()
+                losses.append(out.loss.item())
+            return losses
+
+        ids3 = torch.randint(0, 512, (3, 10))
+        port = _free_port()
+        proc = _start_worker("disagg.mlx_worker", ckpt, port,
+                             fmt="torch")
+        _wait_port(port)
+        try:
+            from disagg.mlx_bridge import (train_bridge_attention,
+                                           unbridge_attention)
+            m_ = LlamaForCausalLM.from_pretrained(ckpt)
+            r_ = LlamaForCausalLM.from_pretrained(ckpt)
+            cl_, br_ = train_bridge_attention(m_, "127.0.0.1", port)
+            ls = _train_run(m_, client=cl_)
+            ls_ref = _train_run(r_)
+            wa = cl_.attn_get_weights(0)
+            ra = r_.model.layers[0].self_attn
+            dw = max((wa[k] - getattr(ra, f"{k}_proj").weight
+                      .detach()).abs().max().item()
+                     for k in ("q", "k", "v", "o"))
+            assert all(abs(a - b) < 1e-4
+                       for a, b in zip(ls, ls_ref)), (ls, ls_ref)
+            assert dw < 1e-4, dw
+            unbridge_attention(br_)
+            cl_.close()
+            print(f"  OK (attention-only training: losses == "
+                  f"monolithic, q/k/v/o weights to {dw:.2e})")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+        # the whole decoder through the worker: attention AND FFN
+        # (fresh worker — trained weights must not leak between
+        # sections)
+        port = _free_port()
+        proc = _start_worker("disagg.mlx_worker", ckpt, port,
+                             fmt="torch")
+        _wait_port(port)
+        try:
+            from disagg.mlx_bridge import (train_bridge_attention,
+                                           train_bridge_model, unbridge,
+                                           unbridge_attention)
+            m_ = LlamaForCausalLM.from_pretrained(ckpt)
+            r_ = LlamaForCausalLM.from_pretrained(ckpt)
+            ca_, bra_ = train_bridge_attention(m_, "127.0.0.1", port)
+            cf_, brf_ = train_bridge_model(m_, "127.0.0.1", port)
+            ls = _train_run(m_, client=ca_)
+            ls_ref = _train_run(r_)
+            wa = ca_.attn_get_weights(0)
+            wf = cf_.get_weights(0)
+            ra = r_.model.layers[0].self_attn
+            rf = r_.model.layers[0].mlp
+            da = max((wa[k] - getattr(ra, f"{k}_proj").weight
+                      .detach()).abs().max().item()
+                     for k in ("q", "k", "v", "o"))
+            df = max((wf[k] - getattr(rf, f"{k}_proj").weight
+                      .detach()).abs().max().item()
+                     for k in ("gate", "up", "down"))
+            assert all(abs(a - b) < 1e-4
+                       for a, b in zip(ls, ls_ref)), (ls, ls_ref)
+            assert da < 1e-4 and df < 1e-4, (da, df)
+            unbridge_attention(bra_)
+            unbridge(brf_)
+            ca_.close()
+            cf_.close()
+            print(f"  OK (whole decoder trains through the worker: "
+                  f"losses == monolithic, attention weights {da:.2e}, "
+                  f"ffn weights {df:.2e})")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+        # ── 16. kv-cache in the attention worker ──────────────────────
+        log("kv cache (generation without re-shipping the prefix)")
+        from transformers import LlamaConfig as _LC
+        gen_d = os.path.join(td, "gen16")
+        LlamaForCausalLM(_LC(
+            vocab_size=512, hidden_size=256, num_hidden_layers=2,
+            num_attention_heads=8, num_key_value_heads=2,
+            intermediate_size=512)).save_pretrained(gen_d)
+        port = _free_port()
+        proc = _start_worker("disagg.mlx_worker", gen_d, port,
+                             fmt="torch")
+        _wait_port(port)
+        try:
+            from transformers import DynamicCache
+            from disagg.mlx_bridge import (bridge_attention,
+                                           unbridge_attention)
+            m_ = LlamaForCausalLM.from_pretrained(gen_d).eval()
+            r_ = LlamaForCausalLM.from_pretrained(gen_d).eval()
+            cl_, br_ = bridge_attention(m_, "127.0.0.1", port)
+            prompt = torch.randint(0, 512, (1, 256))
+
+            def greedy(mm, use_cache=True, steps=24):
+                cur = prompt
+                toks = []
+                cache = DynamicCache() if use_cache else None
+                for _ in range(steps):
+                    with torch.inference_mode():
+                        out = mm(input_ids=cur,
+                                 past_key_values=cache,
+                                 use_cache=use_cache)
+                    nxt = out.logits[0, -1].argmax().item()
+                    toks.append(nxt)
+                    if use_cache:
+                        cur = torch.tensor([[nxt]])
+                    else:
+                        cur = torch.cat(
+                            [cur, torch.tensor([[nxt]])], dim=1)
+                return toks, (cache.get_seq_length()
+                              if cache is not None else 0)
+
+            # record what each shim actually ships: the deterministic
+            # proof that the cache avoids re-shipping the prefix
+            # (timing is reported, not asserted — machine load moves
+            # wall time, shipped shapes do not lie)
+            shipped = []
+            _oc = cl_.attn_call_cached
+            _os = cl_.attn_call
+
+            def _rec_c(layer_idx, x, cos, sin, session, offset):
+                shipped.append(("cached", x.shape[1]))
+                return _oc(layer_idx, x, cos, sin, session, offset)
+
+            def _rec_s(layer_idx, x, cos=None, sin=None):
+                shipped.append(("stateless", x.shape[1]))
+                return _os(layer_idx, x, cos, sin)
+            cl_.attn_call_cached = _rec_c
+            cl_.attn_call = _rec_s
+
+            toks_ref, _ = greedy(r_)
+            t0 = time.time()
+            toks_c, slen = greedy(m_, use_cache=True)
+            t_c = time.time() - t0
+            cached_ships = [n for kind, n in shipped
+                            if kind == "cached"]
+            shipped.clear()
+            t0 = time.time()
+            toks_f, _ = greedy(m_, use_cache=False)
+            t_f = time.time() - t0
+            full_ships = [n for kind, n in shipped
+                          if kind == "stateless"]
+            assert toks_c == toks_ref == toks_f
+            assert slen == 256 + 23, slen
+            # prefill (256) then every decode step ships ONE position
+            assert cached_ships.count(1) == 2 * 23, cached_ships
+            assert cached_ships.count(256) == 2, cached_ships
+            # cacheless re-ships the whole prefix every step
+            assert full_ships and min(full_ships) >= 256, full_ships
+            unbridge_attention(br_)
+            cl_.close()
+            print(f"  OK (cached generation: tokens == torch-cache == "
+                  f"full recompute; cache consistent at {slen}; decode "
+                  f"ships 1 position/step vs the whole "
+                  f"{min(full_ships)}+ prefix; {t_c*1e3:.0f}ms vs "
+                  f"{t_f*1e3:.0f}ms cacheless, timing reported not "
+                  f"asserted)")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
 
         # ── 5. mlx-format weight loading (numpy arrays now) ───────────
         log("mlx-format checkpoint loading path")

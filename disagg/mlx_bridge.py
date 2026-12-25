@@ -30,6 +30,8 @@ Transport: socket (default) or POSIX shared memory
     unbridge(bridged)               # restore the original torch mlps
 """
 
+import itertools
+import weakref
 import json
 import socket
 import time
@@ -166,18 +168,40 @@ class MLXFFNClient:
     def fwd(self, layer_idx: int, x):
         return self.call(layer_idx, x)
 
-    def attn_call(self, layer_idx: int, x, cos, sin):
-        """One attention forward on the worker (rope convention: the
-        block's own cos/sin ship with the hidden states)."""
+    def attn_call(self, layer_idx: int, x, cos=None, sin=None):
+        """One attention forward on the worker. rope families ship the
+        block's own cos/sin; absolute-position families ship x only."""
+        tensors = [x] + ([t for t in (cos, sin) if t is not None])
         payload = self._frame_multi(
             {"op": "fwd", "part": "attn", "layer": layer_idx,
-             "shapes": [list(x.shape), list(cos.shape),
-                        list(sin.shape)]}, [x, cos, sin])
+             "shapes": [list(t.shape) for t in tensors]}, tensors)
         return self._parse(self._call_raw(payload))[0].to(
             x.device, dtype=x.dtype)
 
+    def attn_call_cached(self, layer_idx: int, x, cos, sin, session,
+                         offset):
+        """Cached attention forward: ships only the new positions and
+        the caller's cached length; returns (y, k_new, v_new) with the
+        new roped k/v for the caller's cache."""
+        tensors = [x] + ([t for t in (cos, sin) if t is not None])
+        payload = self._frame_multi(
+            {"op": "fwd", "part": "attn", "layer": layer_idx,
+             "shapes": [list(t.shape) for t in tensors],
+             "session": session, "offset": offset}, tensors)
+        y, k, v = self._parse(self._call_raw(payload))[:3]
+        return (y.to(x.device, dtype=x.dtype),
+                k.to(x.device, dtype=x.dtype),
+                v.to(x.device, dtype=x.dtype))
+
     def bwd(self, layer_idx: int, dy):
         payload = self._frame({"op": "bwd", "layer": layer_idx,
+                               "shape": list(dy.shape)}, dy)
+        return self._parse(self._call_raw(payload))[0].to(
+            dy.device, dtype=dy.dtype)
+
+    def attn_bwd(self, layer_idx: int, dy):
+        payload = self._frame({"op": "bwd", "part": "attn",
+                               "layer": layer_idx,
                                "shape": list(dy.shape)}, dy)
         return self._parse(self._call_raw(payload))[0].to(
             dy.device, dtype=dy.dtype)
@@ -199,6 +223,18 @@ class MLXFFNClient:
         tensors = self._parse(resp)
         if keys is None:  # older worker: llama layout
             keys = ["gate", "up", "down"]
+        return {k: t for k, t in zip(keys, tensors)}
+
+    def attn_get_weights(self, layer_idx: int):
+        payload = self._frame({"op": "get", "part": "attn",
+                               "layer": layer_idx})
+        resp = self._call_raw(payload)
+        hdr, _, _ = resp.partition(b"\n")
+        import json
+        keys = json.loads(hdr).get("keys")
+        tensors = self._parse(resp)
+        if keys is None:
+            raise RuntimeError("worker did not report attention keys")
         return {k: t for k, t in zip(keys, tensors)}
 
     def ping(self, payload: bytes) -> bytes:
@@ -284,13 +320,29 @@ class MLXTrainResidualShim(MLXTrainShim):
                                   residual)
 
 
+_attn_sessions = weakref.WeakKeyDictionary()
+_attn_session_ids = itertools.count(1)
+
+
+def _attn_session_for(cache) -> int:
+    """One session id per cache OBJECT: a fresh cache is a fresh
+    generation, a dead cache frees its id (weakref)."""
+    sid = _attn_sessions.get(cache)
+    if sid is None:
+        sid = next(_attn_session_ids)
+        _attn_sessions[cache] = sid
+    return sid
+
+
 class MLXAttnShim(torch.nn.Module):
     """Stands in for one layer's attention module on the inference
     path: q/k/v/o projections, rope with the block's own cos/sin, GQA
-    and causal softmax all run on the worker. Falls back to the
-    original torch module when a non-trivial attention mask or a kv
-    cache shows up (the worker attends over the full prefix — correct,
-    but there is no cache reuse across steps)."""
+    and causal softmax all run on the worker. With a cache object in
+    play the worker keeps the kv history itself (the shim ships only
+    new positions and mirrors the new k/v into the caller's cache), so
+    generation does not re-ship the prefix every step. A non-trivial
+    attention mask, or a cache the worker cannot follow, falls back to
+    the original torch module."""
 
     def __init__(self, client: MLXFFNClient, layer_idx: int,
                  original: torch.nn.Module):
@@ -307,26 +359,93 @@ class MLXAttnShim(torch.nn.Module):
         # keyword depending on the family; accept both
         if x is None:
             x = hidden_states
-        # an EMPTY cache object is how plain forwards come (use_cache
-        # on, nothing cached yet) — the worker path is fine there; a
-        # cache WITH content means generation history: fall back
-        pkv = kwargs.get("past_key_values")
-        cache_loaded = pkv is not None and not (
-            hasattr(pkv, "get_seq_length")
-            and pkv.get_seq_length() == 0)
-        if attention_mask is not None or position_embeddings is None \
-                or cache_loaded:
+        if attention_mask is not None:
             if not self._warned:
-                log("attention shim fell back to torch (mask or "
-                    "loaded kv cache in play — the worker path is "
-                    "full-prefix, cacheless)")
+                log("attention shim fell back to torch (attention "
+                    "mask in play)")
                 self._warned = True
             return self.original(
                 x, position_embeddings=position_embeddings,
                 attention_mask=attention_mask, **kwargs)
-        cos, sin = position_embeddings
-        y = self.client.attn_call(self.layer_idx, x, cos, sin)
+        cos = sin = None
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        pkv = kwargs.get("past_key_values")
+        if pkv is None or not hasattr(pkv, "get_seq_length") \
+                or not hasattr(pkv, "update"):
+            # stateless: no usable cache object, full prefix per call
+            y = self.client.attn_call(self.layer_idx, x, cos, sin)
+            return (y, None)
+        session = _attn_session_for(pkv)
+        # the per-layer length: the cache's global length reflects
+        # layers that already ran this step
+        offset = pkv.get_seq_length(self.layer_idx)
+        try:
+            y, k, v = self.client.attn_call_cached(
+                self.layer_idx, x, cos, sin, session, offset)
+            # transformers 5.x signature: update(key, value, layer_idx,
+            # cache_kwargs) — the cache object is mutated in place
+            pkv.update(k, v, self.layer_idx, {})
+        except RuntimeError as e:
+            # the worker cannot follow this cache (or the cache
+            # refuses the update): the original module computes from
+            # the caller's own cache state, which stays correct
+            if not self._warned:
+                import traceback
+                log(f"attention shim fell back to torch:\n"
+                    f"{traceback.format_exc()}")
+                self._warned = True
+            return self.original(
+                x, position_embeddings=position_embeddings,
+                attention_mask=attention_mask, **kwargs)
         # the causal-lm attention interface returns (output, weights)
+        return (y, None)
+
+
+class _AttnFunction(torch.autograd.Function):
+    """Training forward/backward through the worker. Weight gradients
+    accumulate on the worker; only dx comes back through autograd."""
+
+    @staticmethod
+    def forward(ctx, client, layer_idx, x, cos, sin):
+        ctx.client = client
+        ctx.layer_idx = layer_idx
+        out = client.attn_call(layer_idx, x, cos, sin)
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        dx = ctx.client.attn_bwd(ctx.layer_idx, dy)
+        return None, None, dx, None, None
+
+
+class MLXTrainAttnShim(torch.nn.Module):
+    """The training stand-in for one layer's attention: the forward
+    and the analytic backward are worker round trips wrapped in an
+    autograd function. A non-trivial attention mask falls back to the
+    original torch module (masked training is not bridged)."""
+
+    def __init__(self, client: MLXFFNClient, layer_idx: int,
+                 original: torch.nn.Module):
+        super().__init__()
+        self.client = client
+        self.layer_idx = layer_idx
+        self.original = original
+
+    def forward(self, x=None, hidden_states=None,
+                position_embeddings=None, attention_mask=None,
+                **kwargs):
+        if x is None:
+            x = hidden_states
+        if attention_mask is not None:
+            return self.original(
+                x, position_embeddings=position_embeddings,
+                attention_mask=attention_mask, **kwargs)
+        cos = sin = None
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        y = _AttnFunction.apply(self.client, self.layer_idx, x,
+                                cos, sin)
         return (y, None)
 
 
@@ -367,6 +486,39 @@ def unbridge_attention(bridged):
     for layer, attr, original, shim in bridged:
         if getattr(layer, attr, None) is shim:
             setattr(layer, attr, original)
+
+
+def train_bridge_attention(model, host: str, port: int,
+                           transport: str = "socket"):
+    """Training bridge for attention: replace every attention module
+    with an autograd-connected shim. After loss.backward(), one
+    client.step(lr) updates the worker's FFN and attention weights
+    together (bridge the FFNs with train_bridge_model on the same
+    worker to train the whole decoder through it)."""
+    from .ffn import find_attn
+    from .split import find_decoder_layers
+
+    client = MLXFFNClient(host, port, transport=transport)
+    layers = find_decoder_layers(model)
+    bridged = []
+    for i, layer in enumerate(layers):
+        found = find_attn(layer)
+        if found is None:
+            raise SystemExit(
+                f"ERROR: {type(layer).__name__} has no recognizable "
+                f"attention module — refusing rather than "
+                f"mis-computing")
+        original, attr = found
+        shim = MLXTrainAttnShim(client, i, original)
+        setattr(layer, attr, shim)
+        bridged.append((layer, attr, original, shim))
+    n_moved = sum(p.numel() for _, _, o, _ in bridged
+                  for p in o.parameters())
+    log(f"train-bridged {len(bridged)} attention modules "
+        f"({n_moved/1e6:.1f}M params) to {host}:{port} ({transport}); "
+        f"gradients flow both ways, attention weights optimize "
+        f"worker-side")
+    return client, bridged
 
 
 def _replace_mlps(model, shim_factory):

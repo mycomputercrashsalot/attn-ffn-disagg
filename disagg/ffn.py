@@ -457,106 +457,198 @@ def _attn_named_projs(mod):
 
 def detect_attn(mod, config=None):
     """-> {"q": attr, "k": attr, "v": attr, "o": attr, keys: [...],
-    n_heads, n_kv, head_dim, hidden} for a rope-convention attention
-    module, or raises SystemExit with the reason."""
+    n_heads, n_kv, head_dim, hidden, rope: bool, fused: attr|None} for
+    a mainstream attention module — separate q/k/v/o projections or a
+    FUSED qkv matrix plus o (gpt-neox, gpt-2). rope=True when the block
+    passes position_embeddings (cos/sin); gpt-2-style absolute-position
+    attention has no rope and the worker skips it. raises SystemExit
+    with the reason for anything else."""
     import inspect
 
     projs = _attn_named_projs(mod)
-    if len(projs) < 4:
+    if len(projs) < 2:
         raise SystemExit(
             f"ERROR: {type(mod).__name__} has {len(projs)} weighted "
-            f"children — fused-qkv blocks (one matrix for q, k and v) "
-            f"and non-standard attention are refused rather than "
-            f"mis-computed")
+            f"children — non-standard attention is refused rather "
+            f"than mis-computed")
     try:
         params = list(inspect.signature(mod.forward).parameters)
     except (TypeError, ValueError):
         params = []
-    if "position_embeddings" not in params:
-        raise SystemExit(
-            f"ERROR: {type(mod).__name__} does not take "
-            f"position_embeddings — only the rope convention (the "
-            f"block passes cos/sin) is bridged to mlx; internal-rotary "
-            f"and alibi conventions stay local")
+    rope = "position_embeddings" in params
 
-    def _pick(hints, taken):
-        for h in hints:
-            for n in projs:
-                if n not in taken and n == h:
-                    return n
-        for h in hints:
-            for n in projs:
-                if n not in taken and h in n:
-                    return n
-        return None
-
-    taken = []
-    roles = {}
-    for role, hints in (("q", ("q_proj", "query", "Wq")),
-                        ("k", ("k_proj", "key", "Wk")),
-                        ("v", ("v_proj", "value", "Wv"))):
-        n = _pick(hints, taken)
-        if n is None:
-            raise SystemExit(
-                f"ERROR: could not identify the {role} projection in "
-                f"{type(mod).__name__} (weighted children: "
-                f"{sorted(projs)}) — refusing rather than "
-                f"mis-computing")
-        roles[role] = n
-        taken.append(n)
-    # o: the remaining projection whose input width matches q's output
-    q_out = projs[roles["q"]][0]
-    o = None
-    for n, (out, inp) in projs.items():
-        if n not in taken and inp == q_out:
-            o = n
-            break
-    if o is None:
-        raise SystemExit(
-            f"ERROR: could not identify the output projection in "
-            f"{type(mod).__name__} (no remaining projection with "
-            f"input width {q_out}) — refusing rather than "
-            f"mis-computing")
-    roles["o"] = o
-    taken.append(o)
-
-    hidden = projs[roles["q"]][1]
-    kv_out = projs[roles["k"]][0]
     heads = getattr(config, "num_attention_heads", None)
     kv_heads = getattr(config, "num_key_value_heads", heads)
+    hidden = getattr(config, "hidden_size", None) \
+        or getattr(config, "n_embd", None) \
+        or getattr(config, "d_model", None)
     head_dim = getattr(config, "head_dim", None)
-    if head_dim is None and heads:
+    if head_dim is None and heads and hidden:
         head_dim = hidden // heads
-    if heads is None or head_dim is None:
+    if not (heads and kv_heads and head_dim and hidden):
         raise SystemExit(
             f"ERROR: {type(mod).__name__}: could not derive head "
             f"counts from the config — refusing rather than "
             f"mis-computing")
-    if heads * head_dim != q_out or kv_heads * head_dim != kv_out:
+    q_out = heads * head_dim
+    kv_out = kv_heads * head_dim
+
+    # the output projection: named first (q_proj can share its shape
+    # when head_dim * heads == hidden), shape as the fallback
+    o = None
+    for hint in ("o_proj", "out_proj", "c_proj", "dense", "output"):
+        for n, (out, inp) in projs.items():
+            if n == hint and inp == q_out and out == hidden:
+                o = n
+                break
+        if o is not None:
+            break
+    if o is None:
+        for n, (out, inp) in projs.items():
+            if inp == q_out and out == hidden:
+                o = n
+                break
+    if o is None:
         raise SystemExit(
-            f"ERROR: {type(mod).__name__}: head algebra mismatch "
-            f"(heads {heads} x head_dim {head_dim} != q out {q_out}, "
-            f"kv {kv_heads} x {head_dim} != k out {kv_out}) — "
-            f"refusing rather than mis-computing")
-    if q_out != projs[roles["o"]][1]:
-        raise SystemExit(
-            f"ERROR: {type(mod).__name__}: o projection input "
-            f"{projs[roles['o']][1]} != q output {q_out}")
+            f"ERROR: {type(mod).__name__}: no output projection with "
+            f"input width {q_out} and output width {hidden} "
+            f"(weighted children: {sorted(projs)}) — refusing rather "
+            f"than mis-computing")
+
+    taken = [o]
+    spec = {"o": o, "n_heads": heads, "n_kv": kv_heads,
+            "head_dim": head_dim, "hidden": hidden, "rope": rope}
+
+    # fused qkv: one matrix of (q_out + 2*kv_out, hidden)
+    fused_out = q_out + 2 * kv_out
+    fused = None
+    for n, (out, inp) in projs.items():
+        if n not in taken and out == fused_out and inp == hidden:
+            fused = n
+            break
+    if fused is not None:
+        taken.append(fused)
+        spec["fused"] = fused
+        spec["q"] = spec["k"] = spec["v"] = fused
+    else:
+        spec["fused"] = None
+        if len(projs) < 4:
+            raise SystemExit(
+                f"ERROR: {type(mod).__name__} has {len(projs)} "
+                f"weighted children and no fused qkv matrix "
+                f"(looked for out width {fused_out}) — fused-mixed "
+                f"and non-standard attention are refused rather than "
+                f"mis-computed")
+
+        def _pick(hints):
+            for h in hints:
+                for n in projs:
+                    if n not in taken and n == h:
+                        return n
+            for h in hints:
+                for n in projs:
+                    if n not in taken and h in n:
+                        return n
+            return None
+
+        for role, hints in (("q", ("q_proj", "query", "Wq")),
+                            ("k", ("k_proj", "key", "Wk")),
+                            ("v", ("v_proj", "value", "Wv"))):
+            n = _pick(hints)
+            if n is None:
+                raise SystemExit(
+                    f"ERROR: could not identify the {role} projection "
+                    f"in {type(mod).__name__} (weighted children: "
+                    f"{sorted(projs)}) — refusing rather than "
+                    f"mis-computing")
+            want = q_out if role == "q" else kv_out
+            if projs[n][0] != want:
+                raise SystemExit(
+                    f"ERROR: {type(mod).__name__}'s {role} projection "
+                    f"{n} has out width {projs[n][0]}, expected "
+                    f"{want} — refusing rather than mis-computing")
+            spec[role] = n
+            taken.append(n)
 
     keys = ["q", "k", "v", "o"]
+    mods = [getattr(mod, spec[r]) for r in keys]
+    if spec["fused"] is not None:
+        mods = [getattr(mod, spec["fused"])] * 3 + \
+            [getattr(mod, spec["o"])]
     keys += [f"b_{k}" for k in list(keys)
-             if getattr(getattr(mod, roles[k]), "bias", None)
-             is not None]
-    return {"q": roles["q"], "k": roles["k"], "v": roles["v"],
-            "o": roles["o"], "keys": keys, "n_heads": heads,
-            "n_kv": kv_heads, "head_dim": head_dim, "hidden": hidden}
+             if getattr(mods[keys.index(k)], "bias", None) is not None]
+    return spec
+
+
+def compose_attn_torch(w, spec, x, cos=None, sin=None):
+    """The attention forward in torch, from extracted Linear-layout
+    weights — mirrors the worker's math exactly and is the verification
+    reference: if this does not reproduce the module's own forward, the
+    family is refused rather than mis-computed."""
+    import math
+
+    import torch
+
+    B, S, H = x.shape
+    nh, nkv, hd = spec["n_heads"], spec["n_kv"], spec["head_dim"]
+
+    def proj(name):
+        y = x @ w[name].T
+        if f"b_{name}" in w:
+            y = y + w[f"b_{name}"]
+        return y
+
+    q = proj("q").reshape(B, S, nh, hd).transpose(1, 2)
+    k = proj("k").reshape(B, S, nkv, hd).transpose(1, 2)
+    v = proj("v").reshape(B, S, nkv, hd).transpose(1, 2)
+    if cos is not None:
+        # partial rope (gpt-neox rotary_pct): only the first ndims of
+        # each head rotate; the tail passes through untouched
+        nd = cos.shape[-1]
+        c = cos.reshape(-1, S, nd)
+        c = c.reshape(1 if c.shape[0] == 1 else B, 1, S, nd)
+        sn = sin.reshape(-1, S, nd)
+        sn = sn.reshape(1 if sn.shape[0] == 1 else B, 1, S, nd)
+
+        def rope(z):
+            z_rot, z_pass = z[..., :nd], z[..., nd:]
+            half = nd // 2
+            r = torch.cat((-z_rot[..., half:], z_rot[..., :half]),
+                          dim=-1)
+            return torch.cat((z_rot * c + r * sn, z_pass), dim=-1)
+
+        q = rope(q)
+        k = rope(k)
+    rep = nh // nkv
+    if rep > 1:
+        k = k.repeat_interleave(rep, dim=1)
+        v = v.repeat_interleave(rep, dim=1)
+    scores = q @ k.transpose(-1, -2) / math.sqrt(hd)
+    causal = torch.triu(torch.ones(S, S, dtype=torch.bool), 1)
+    scores = scores.masked_fill(causal, float("-inf"))
+    p = scores.softmax(-1)
+    out = (p @ v).transpose(1, 2).reshape(B, S, nh * hd)
+    y = out @ w["o"].T
+    if "b_o" in w:
+        y = y + w["b_o"]
+    return y
 
 
 def find_attn(layer):
     """The attention module of one decoder layer and its attribute, for
     the conventions detect_attn supports. Returns (module, attr) or
-    None."""
+    None. Named attributes win (every family names its attention);
+    the structural fallback is strict so a dense FFN (also 2 weighted
+    children) can never be mistaken for fused-qkv attention."""
+    for attr in _ATTN_ATTRS:
+        if hasattr(layer, attr):
+            return getattr(layer, attr), attr
     for mod, attr in _layer_candidates(layer):
-        if len(_attn_named_projs(mod)) >= 4:
+        projs = _attn_named_projs(mod)
+        if len(projs) >= 4:
             return mod, attr
+        if len(projs) == 2:
+            outs = sorted(p[0] for p in projs.values())
+            if outs[1] == 3 * outs[0]:  # fused (3H, H) + o (H, H)
+                return mod, attr
     return None

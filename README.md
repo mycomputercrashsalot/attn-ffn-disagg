@@ -14,7 +14,11 @@ cross-runtime bridge (mlx worker)
 
     python3 -m disagg.mlx_worker --model ./ckpt --port 8940 &
 
-attention runs in mlx too: bridge_attention(model, host, port) sends every rope-convention attention module (q/k/v/o projections, rotary applied with the block's own cos/sin, GQA, causal softmax) to the worker, and bridge_model sends the FFNs — use both to put the whole decoder on the worker. logits equal the torch run to fp tolerance and greedy tokens are identical (selftest 13). attention bridging is inference-only, the FFN side trains; masks and loaded kv caches fall back to the local torch module, and there is no kv-cache reuse through the worker — each step attends over the full prefix, correct but not faster for generation.
+attention runs in mlx too: bridge_attention(model, host, port) sends every mainstream attention module to the worker — separate q/k/v/o projections or a fused qkv matrix (gpt-neox interleaves q/k/v per head, gpt-2 concatenates them; the split is chosen by numerically reproducing the module's own forward, and what cannot be reproduced, like alibi, is refused with the reason), rope with the block's own cos/sin (partial rope included), GQA, causal softmax, or no rope at all for absolute-position families like gpt-2. bridge_model sends the FFNs — use both to put the whole decoder on the worker. logits equal the torch run to fp tolerance and greedy tokens are identical (selftest 13, 14).
+
+attention trains too: train_bridge_attention wraps the attention in autograd the same way train_bridge_model wraps the FFNs — the analytic backward (projections, rope transpose, GQA, causal softmax) runs on the worker, and after loss.backward() one client.step(lr) updates the worker's attention and FFN weights together while a torch optimizer handles the rest. losses and final weights equal the monolithic run (selftest 15).
+
+generation: with a cache object in play the worker keeps the kv history itself — the shim ships only the new positions each step and mirrors the new k/v into the caller's cache, so decode does not re-ship the prefix (selftest 16: tokens equal torch-cache and full recompute, decode ships one position per step). a non-trivial attention mask falls back to the local torch module.
 
 for the FFNs: bridge_model(model, host, port) for inference; train_bridge_model, then loss.backward(), client.step(lr), torch_opt.step() for training. transport is a socket or shared memory (transport="shm", about 2-5x faster at 64 MiB). the protocol lives in disagg.serve: json header + float32 bytes, buffered reads.
 

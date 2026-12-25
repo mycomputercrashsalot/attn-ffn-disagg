@@ -112,7 +112,7 @@ def dispatch(worker, frame: bytes) -> bytes:
             tensors = [(np.frombuffer(body, dtype="<f4").copy(),
                         list(np.frombuffer(body, dtype="<f4").shape))]
         elif op == "fwd" and req.get("part") == "attn":
-            # attention: three tensors in (x, cos, sin), one out
+            # attention: x, and cos/sin when the family uses rope
             got = []
             off = 0
             for sh in req["shapes"]:
@@ -123,13 +123,21 @@ def dispatch(worker, frame: bytes) -> bytes:
                     body, dtype="<f4", count=n, offset=off)
                     .copy().reshape(sh))
                 off += n * 4
-            y = worker.attn_fwd(req["layer"], *got)
-            tensors = [_tensor(y)]
+            while len(got) < 3:
+                got.append(None)
+            if req.get("session") is not None:
+                y, k, v = worker.attn_fwd_cached(
+                    req["layer"], req["session"],
+                    req.get("offset", 0), *got)
+                tensors = [_tensor(y), _tensor(k), _tensor(v)]
+            else:
+                y = worker.attn_fwd(req["layer"], *got)
+                tensors = [_tensor(y)]
         elif op == "bwd" and req.get("part") == "attn":
-            raise RuntimeError(
-                "attention bridging is inference-only — no attention "
-                "autograd on the worker; FFNs train through the ffn "
-                "part")
+            dy = np.frombuffer(body, dtype="<f4").reshape(
+                req["shape"])
+            dx = worker.attn_bwd(req["layer"], dy)
+            tensors = [_tensor(dx)]
         elif op == "fwd":
             x = np.frombuffer(body, dtype="<f4").reshape(req["shape"])
             y = worker.fwd(req["layer"], x)
@@ -141,6 +149,9 @@ def dispatch(worker, frame: bytes) -> bytes:
         elif op == "step":
             worker.step(req.get("lr", 1e-3), req.get("wd", 0.01))
             tensors = [(np.ones((1,), dtype=np.float32), [1])]
+        elif op == "get" and req.get("part") == "attn":
+            ws = worker.get_attn(req["layer"])
+            tensors = [_tensor(ws[k]) for k in ws]
         elif op == "get":
             ws = worker.get(req["layer"])
             tensors = [_tensor(ws[k]) for k in ws]
@@ -186,8 +197,13 @@ def serve_connection(conn, worker):
         # attention requests carry several tensors ("shapes"); ffns one
         # ("shape")
         if req.get("part") == "attn":
+            # fwd carries several tensors ("shapes"); bwd carries one
+            # ("shape"); get carries none
+            shapes = req.get("shapes")
+            if not shapes and "shape" in req:
+                shapes = [req["shape"]]
             n = 0
-            for sh in req.get("shapes", []):
+            for sh in shapes or []:
                 m = 1
                 for d in sh:
                     m *= d
