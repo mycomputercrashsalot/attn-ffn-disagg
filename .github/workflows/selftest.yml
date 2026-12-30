@@ -18,9 +18,10 @@ jobs:
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install transformers
-          # the ORT proof runs on linux (CPU EP; no CoreML there — the
-          # worker reports the fallback). mlx has cpu wheels for linux;
-          # the mlx proofs run where it installs, skip with a printed
+          # the ORT proof runs on linux too: the selftest asks
+          # onnxruntime for its providers and passes the cpu EP when
+          # the build has no CoreML. mlx has cpu wheels for linux; the
+          # mlx proofs run where it installs, skip with a printed
           # reason where not.
           pip install onnxruntime onnx
           pip install mlx || true

@@ -1095,16 +1095,23 @@ def _ort_section(td, ckpt, ids):
     import torch
     from transformers import LlamaForCausalLM
 
-    log("ort worker: FFN through ONNX Runtime (CoreML EP)")
     try:
         import onnx  # noqa: F401
-        import onnxruntime  # noqa: F401
+        import onnxruntime as ort
     except ImportError:
         print("  SKIP: onnxruntime/onnx not installed")
         return
 
+    # CoreML is the apple path; a linux onnxruntime build offers only
+    # the CPU EP. the proof runs on whichever this build actually has —
+    # ask it instead of starting the worker with its coreml default
+    prov = ("coreml" if "CoreMLExecutionProvider"
+            in ort.get_available_providers() else "cpu")
+    log(f"ort worker: FFN through ONNX Runtime ({prov} EP)")
+
     port = _free_port()
-    worker = _start_worker("disagg.ort_worker", ckpt, port)
+    worker = _start_worker("disagg.ort_worker", ckpt, port,
+                           extra=["--provider", prov])
     try:
         _wait_port(port)
         from disagg.mlx_bridge import bridge_model, unbridge

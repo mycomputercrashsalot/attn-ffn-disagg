@@ -135,7 +135,8 @@ class Worker:
                 f"ERROR: provider '{provider}' ({wanted}) not in this "
                 f"onnxruntime build; available: {available}")
         self.providers = [wanted]
-        if "CPUExecutionProvider" in available:
+        if (wanted != "CPUExecutionProvider"
+                and "CPUExecutionProvider" in available):
             self.providers.append("CPUExecutionProvider")
         if wanted != "CPUExecutionProvider":
             log(f"provider {wanted} active — placement beyond that is "
@@ -191,10 +192,11 @@ def main():
 
     n_params = sum(w.size for d in ffns.values()
                    for k, w in d.items() if k != "spec")
+    note = (" (CoreML decides ANE vs GPU vs CPU per op)"
+            if "CoreMLExecutionProvider" in worker.providers else "")
     log(f"serving {len(ffns)} FFN layers ({n_params/1e6:.1f}M params) on "
-        f"{args.host}:{args.port}; provider chain: {worker.providers} "
-        f"(CoreML decides ANE vs GPU vs CPU per op); static-shape "
-        f"sessions compile per request shape")
+        f"{args.host}:{args.port}; provider chain: {worker.providers}"
+        f"{note}; static-shape sessions compile per request shape")
 
     from .serve import serve_connection
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
