@@ -49,6 +49,11 @@
      (the shim mirrors new k/v into the caller's cache) — greedy
      tokens equal torch-cache and full recompute, and cached decode is
      faster than re-shipping the prefix every step
+17. layer-staged serving (the PP axis): the model's layers split
+     across stage workers behind one router — clients unchanged, the
+     same bridge drives the staged chain, greedy tokens equal the
+     torch run and the unstaged bridge, and a request for a layer no
+     stage owns is refused with the reason
 
 Run: python3 -m disagg.selftest
 """
@@ -967,6 +972,82 @@ def main():
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+
+        # ── 17. layer-staged serving: the PP axis over the cluster ──
+        log("layer-staged serving (the pipeline axis)")
+        sp1, sp2, rport = _free_port(), _free_port(), _free_port()
+        wa = _start_worker("disagg.mlx_worker", ckpt, sp1,
+                           fmt="torch", extra=["--layers", "0:1"])
+        wb = _start_worker("disagg.mlx_worker", ckpt, sp2,
+                           fmt="torch", extra=["--layers", "1:2"])
+        router = subprocess.Popen(
+            [sys.executable, "-m", "disagg.staged",
+             "--stages", f"127.0.0.1:{sp1}:0:1,127.0.0.1:{sp2}:1:2",
+             "--port", str(rport)],
+            cwd=os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        _wait_port(sp1)
+        _wait_port(sp2)
+        _wait_port(rport)
+        try:
+            from disagg.mlx_bridge import (bridge_attention,
+                                           bridge_model)
+            smodel = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            sref = LlamaForCausalLM.from_pretrained(ckpt).eval()
+            # attention first (kv cache rides with its layer's
+            # stage), then the FFNs — both through the router
+            saclient, _ = bridge_attention(
+                smodel, "127.0.0.1", rport)
+            sclient, _ = bridge_model(smodel, "127.0.0.1", rport)
+            sids = torch.randint(0, 512, (2, 16))
+            with torch.inference_mode():
+                y_staged = smodel(input_ids=sids).logits
+                y_ref = sref(input_ids=sids).logits
+            d = (y_staged - y_ref).abs().max().item()
+            assert d < 1e-4, d
+
+            def _greedy_s(m):
+                cur = torch.tensor([[1, 2, 3]])
+                toks = []
+                for _ in range(6):
+                    with torch.inference_mode():
+                        nxt = m(input_ids=cur).logits[0, -1] \
+                            .argmax().item()
+                    toks.append(nxt)
+                    cur = torch.cat([cur, torch.tensor([[nxt]])],
+                                    dim=1)
+                return toks
+
+            t_staged = _greedy_s(smodel)
+            t_ref = _greedy_s(sref)
+            assert t_staged == t_ref, (t_staged, t_ref)
+            # a request for a layer no stage owns is refused with
+            # the reason, not mis-computed
+            c = socket.create_connection(("127.0.0.1", rport))
+            c.sendall(b'{"op": "get", "layer": 7}\n')
+            resp = b""
+            while not resp.endswith(b"\n"):
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                resp += chunk
+            c.close()
+            assert b"error" in resp and b"layer 7" in resp, resp
+            saclient.close()
+            sclient.close()
+            print(f"  OK (layer-staged: 2 stages behind one router, "
+                  f"attention+ffn both routed (kv cache rides with "
+                  f"its layer's stage), logits {d:.2e}, greedy "
+                  f"tokens == torch, unowned layer refused with the "
+                  f"reason)")
+        finally:
+            router.terminate()
+            router.wait(timeout=10)
+            wa.terminate()
+            wa.wait(timeout=10)
+            wb.terminate()
+            wb.wait(timeout=10)
 
         # ── 5. mlx-format weight loading (numpy arrays now) ───────────
         log("mlx-format checkpoint loading path")

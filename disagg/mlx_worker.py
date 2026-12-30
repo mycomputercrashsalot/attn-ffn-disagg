@@ -801,6 +801,10 @@ def main():
                          "it to add activations before detection")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8940)
+    ap.add_argument("--layers", default=None,
+                    help="serve only this layer range, FIRST:LAST "
+                         "(exclusive last) — a stage in layer-staged "
+                         "serving; default serves every layer")
     args = ap.parse_args()
 
     if args.extra:
@@ -826,6 +830,12 @@ def main():
         del model
     else:
         ffns = load_ffn_weights(args.model, args.format)
+    if args.layers:
+        first, last = (int(x) for x in args.layers.split(":"))
+        ffns = {li: d for li, d in ffns.items()
+                if first <= li < last}
+        attns = {li: d for li, d in attns.items()
+                 if first <= li < last}
     worker = Worker(ffns, attns)
     n_params = sum(w.size for d in ffns.values()
                    for k, w in d.items() if k != "spec")
